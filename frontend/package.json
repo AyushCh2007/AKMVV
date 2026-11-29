@@ -1,0 +1,39 @@
+{
+  "name": "akmvv-frontend",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build && node scripts/build-sw.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src vite.config.ts",
+    "test:smoke": "node --test tests/dashboard.test.mjs",
+    "test:docs": "node --test tests/swagger.test.mjs",
+    "test:phase3": "node --test tests/phase3.test.mjs",
+    "test:voice": "node --test tests/voice.test.mjs",
+    "test:voice-live": "node --test tests/voice-live.test.mjs",
+    "test:pwa": "node --test tests/pwa.test.mjs"
+  },
+  "dependencies": {
+    "@fontsource/inter": "5.2.8",
+    "@fontsource/noto-sans-devanagari": "5.2.8",
+    "lucide-react": "0.468.0",
+    "react": "19.2.3",
+    "react-dom": "19.2.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.1.18",
+    "@types/react": "19.2.7",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "5.1.2",
+    "eslint": "10.16.0",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "playwright-core": "1.58.2",
+    "redoc": "2.5.4",
+    "swagger-ui-dist": "5.36.0",
+    "tailwindcss": "4.1.18",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.74.0",
+    "vite": "7.3.8"
+  }
+}

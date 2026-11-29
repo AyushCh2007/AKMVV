@@ -1,0 +1,16 @@
+{
+  "id": "/",
+  "name": "AKMVV",
+  "short_name": "AKMVV",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#984b58",
+  "background_color": "#fff9f5",
+  "lang": "en",
+  "icons": [
+    { "src": "/icons/akmvv-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/akmvv-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/akmvv-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

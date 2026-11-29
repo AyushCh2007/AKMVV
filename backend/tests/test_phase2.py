@@ -1,0 +1,425 @@
+import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from threading import Barrier
+from unittest import TestCase, skipUnless
+from unittest.mock import patch
+from uuid import UUID, uuid4
+
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.orm import Session
+
+from app.core.database import engine, get_read_session, get_write_session
+from app.core.demo import DEMO_SHOP_ID
+from app.core.seed import seed_demo, seed_id
+from app.main import app
+from app.models import Customer, Draft, KhataEntry, Product, Shop, StockMovement, Transaction, TransactionItem
+
+API = "/api/v1"
+DATE = "2026-11-28"
+RICE, SUGAR, TEA, RAMESH, MEERA = map(
+    lambda name: str(seed_id(name)), ("rice", "sugar", "tea", "Ramesh", "Meera Joshi")
+)
+
+
+def line(product=RICE, quantity="1.000", price="60.00", **extra):
+    return {"product_id": product, "quantity": quantity, "unit_price": price, **extra}
+
+
+@skipUnless(os.getenv("AKMVV_PHASE2_TESTS") == "1", "requires the dedicated PostgreSQL verification database")
+class PhaseTwoTest(TestCase):
+    def setUp(self):
+        self.assertEqual(engine.url.database, "akmvv_phase2_verify", "Refusing to run write tests on the main database")
+        self.admin = engine.execution_options(isolation_level="AUTOCOMMIT")
+        self.database = f"akmvv_p2_{uuid4().hex}"
+        with self.admin.connect() as conn:
+            conn.exec_driver_sql(f"CREATE DATABASE {self.database}")
+        self.addCleanup(self.drop_test_database)
+        self.db = create_engine(engine.url.set(database=self.database))
+        self.addCleanup(self.db.dispose)
+        with patch("app.core.database.engine", self.db):
+            command.upgrade(Config("alembic.ini"), "head")
+        with Session(self.db) as session, session.begin():
+            seed_demo(session)
+
+        def test_session():
+            with Session(self.db) as session:
+                yield session
+
+        app.dependency_overrides[get_read_session] = test_session
+        app.dependency_overrides[get_write_session] = test_session
+        self.addCleanup(app.dependency_overrides.clear)
+        self.client = TestClient(app, raise_server_exceptions=False)
+        self.addCleanup(self.client.close)
+
+    def drop_test_database(self):
+        with self.admin.connect() as conn:
+            conn.exec_driver_sql(f"DROP DATABASE {self.database}")
+
+    def response(self, method, path, expected=200, data=None, key=None, headers=None):
+        headers = dict(headers or {})
+        if key is not None:
+            headers["Idempotency-Key"] = key
+        result = self.client.request(method, API + path, headers=headers, json=data)
+        self.assertEqual(result.status_code, expected, result.text)
+        return result.json()
+
+    def draft(self, type, **data):
+        return self.response("POST", "/drafts", 201, {"type": type, "business_date": DATE, **data})
+
+    def confirm(self, draft, key=None, expected=200, **changes):
+        return self.response(
+            "POST", f"/drafts/{draft['draft_id']}/confirm", expected,
+            {"confirmed": True, "version": draft["version"], **changes}, key=key or str(uuid4()),
+        )
+
+    def post(self, type, **data):
+        draft = self.draft(type, **data)
+        self.assertTrue(draft["can_confirm"], draft)
+        return self.confirm(draft)
+
+    def reverse(self, tx, expected=200, key=None, **changes):
+        return self.response("POST", f"/transactions/{tx['transaction_id']}/reverse", expected, {
+            "confirmed": True, "reason": "Incorrect entry", **changes,
+        }, key=key or str(uuid4()))
+
+    def detail(self, tx):
+        return self.response("GET", f"/transactions/{tx['transaction_id']}")
+
+    def product(self, product=RICE):
+        return self.response("GET", f"/products/{product}")
+
+    def ledger(self, customer=RAMESH):
+        return self.response("GET", f"/customers/{customer}/ledger")
+
+    def counts(self):
+        with Session(self.db) as session:
+            return tuple(session.scalar(select(func.count()).select_from(table)) for table in (
+                Transaction, TransactionItem, StockMovement, KhataEntry,
+            ))
+
+    def assert_reconciled(self):
+        with Session(self.db) as session:
+            for product in session.scalars(select(Product)):
+                movement = session.scalar(select(func.sum(StockMovement.quantity_delta)).where(
+                    StockMovement.shop_id == product.shop_id, StockMovement.product_id == product.id,
+                ))
+                self.assertEqual(product.stock_qty, movement or 0)
+            for entry in session.scalars(select(KhataEntry)):
+                self.assertGreaterEqual(entry.balance_after, 0)
+
+    def test_catalog_create_edit_archive_opening_stock_and_price_history(self):
+        payload = {"name": "Chana", "category": "Staples", "unit": "kg", "selling_price": "50",
+                   "cost_price": "22.00", "initial_stock": "3.000"}
+        opened = self.response("POST", "/products", 201, payload, key="new-product")
+        replay = self.response("POST", "/products", 201, payload | {"initial_stock": "3"}, key="new-product")
+        self.assertEqual(opened, replay)
+        self.assertEqual(opened["selling_price"], "50.00")
+        product_id = opened["id"]
+        customer = self.response("POST", "/customers", 201, {"name": "Historical name", "phone": "000"})
+        tx = self.post("sale", payment_method="credit", customer_id=customer["id"], items=[line(product_id, price="50")])
+        self.response("PATCH", f"/products/{product_id}", data={
+            "name": "Updated chana", "selling_price": "75", "cost_price": None, "active": False,
+        })
+        self.response("PATCH", f"/customers/{customer['id']}", data={"name": "Updated name", "active": False})
+        self.assertEqual(self.response("POST", "/products", 201, payload, key="new-product"), opened)
+        detail = self.detail(tx)
+        self.assertEqual(detail["customer_name_snapshot"], "Historical name")
+        self.assertEqual(detail["items"][0]["product_name_snapshot"], "Chana")
+        self.assertEqual(detail["items"][0]["unit_price"], "50.00")
+        self.assertEqual(detail["items"][0]["cost_snapshot"], "22.00")
+        self.assertEqual(detail["cogs"], "22.00")
+        self.assertEqual(self.product(product_id)["stock_qty"], "2.000")
+        self.assertEqual(self.response("GET", f"/products/{product_id}/stock-movements")["total"], 2)
+        self.response("PATCH", f"/products/{product_id}", 422, {"stock_qty": "50"})
+        self.response("PATCH", f"/products/{product_id}", 409, {"unit": "pcs"})
+        self.response("POST", "/customers", 422, {"name": "  "})
+        self.response("POST", "/products", 422, payload | {"selling_price": "0"}, key="bad-product")
+        self.assert_reconciled()
+
+    def test_mandatory_credit_sale_and_repayment(self):
+        self.assertEqual([self.product(p)["stock_qty"] for p in (RICE, SUGAR, TEA)], ["25.000", "15.000", "12.000"])
+        sale = self.post(
+            "sale", payment_method="credit", customer_id=RAMESH, amount="180.00",
+            items=[line(RICE, "2", "60"), line(SUGAR, "1", "60")],
+        )
+        detail = self.detail(sale)
+        self.assertEqual((detail["amount"], detail["cash_received"], detail["cogs"], detail["gross_profit"]),
+                         ("180.00", "0.00", "124.00", "56.00"))
+        self.assertEqual(len(detail["items"]), 2)
+        self.assertEqual(len(sale["stock_updates"]), 2)
+        self.assertEqual(sale["balance"], "180.00")
+        self.assertEqual(self.ledger(MEERA)["balance"], "250.00")
+        self.assertEqual(sum(Decimal(row["balance"]) for row in self.response("GET", "/customers")["items"]),
+                         Decimal("430.00"))
+        repayment = self.post("repayment", payment_method="cash", customer_id=RAMESH, amount="100.00")
+        receipt = self.detail(repayment)
+        self.assertEqual((receipt["amount"], receipt["cash_received"], receipt["gross_profit"]), ("100.00", "100.00", None))
+        self.assertEqual(repayment["stock_updates"], [])
+        self.assertEqual(self.ledger()["balance"], "80.00")
+        self.assertEqual(self.ledger(MEERA)["balance"], "250.00")
+        self.assertEqual([row["amount_delta"] for row in self.ledger()["items"]], ["-100.00", "180.00"])
+        self.assertEqual([self.product(p)["stock_qty"] for p in (RICE, SUGAR, TEA)], ["23.000", "14.000", "12.000"])
+        totals = self.response("GET", "/customers")["items"]
+        self.assertEqual(sorted(row["balance"] for row in totals), ["250.00", "80.00"])
+        self.assertEqual(sum(Decimal(row["balance"]) for row in totals), Decimal("330.00"))
+        self.assertEqual(self.response("GET", "/transactions?type=sale")["total"], 1)
+        self.assertEqual(self.counts(), (4, 2, 5, 3))
+        self.assert_reconciled()
+
+    def test_cash_and_upi_sales_and_unit_conversion(self):
+        cash = self.post("sale", payment_method="cash", items=[line(quantity="500", price="0.06", unit="g")])
+        upi = self.post("sale", payment_method="upi", items=[line(quantity="2", price="70")])
+        self.assertEqual(self.detail(cash)["cash_received"], "30.00")
+        self.assertEqual(self.detail(cash)["cogs"], "20.00")
+        self.assertEqual(self.detail(cash)["items"][0]["unit_snapshot"], "g")
+        self.assertEqual(self.detail(upi)["upi_received"], "140.00")
+        self.assertEqual(self.product()["stock_qty"], "22.500")
+        self.assertEqual(self.ledger()["balance"], "0.00")
+        self.assert_reconciled()
+
+    def test_purchases_weighted_average_and_valuation_reversal(self):
+        first = self.post("purchase", supplier_name="Sample supplier", items=[line(quantity="5", price="70")])
+        self.assertEqual(self.product()["cost_price"], "45.00")
+        self.assertEqual(self.product()["stock_qty"], "30.000")
+        rec = self.detail(first)
+        self.assertEqual((rec["supplier_name"], rec["cash_received"], rec["cogs"]), ("Sample supplier", "0.00", None))
+        second = self.post("purchase", items=[line(quantity="2", price="60"), line(SUGAR, "5", "60")])
+        self.assertEqual((self.product()["cost_price"], self.product(SUGAR)["cost_price"]), ("45.94", "48.00"))
+        self.assertEqual(self.reverse(first, 409)["error"]["code"], "reversal_blocked")
+        self.reverse(second)
+        self.assertEqual((self.product()["cost_price"], self.product(SUGAR)["cost_price"]), ("45.00", "44.00"))
+        self.assertEqual((self.product()["stock_qty"], self.product(SUGAR)["stock_qty"]), ("30.000", "15.000"))
+        self.assert_reconciled()
+
+    def test_expense_and_history_filter_date_status_search_and_paging(self):
+        expense = self.post("expense", amount="150.01", category="Transport", description="Delivery cart")
+        self.assertEqual(self.detail(expense)["items"], [])
+        self.assertEqual(self.product()["stock_qty"], "25.000")
+        self.assertEqual(self.ledger(MEERA)["balance"], "250.00")
+        page = self.response("GET", f"/transactions?from={DATE}&to={DATE}&search=delivery&type=expense&limit=1")
+        self.assertEqual((page["total"], page["items"][0]["id"]), (1, expense["transaction_id"]))
+        self.assertEqual(self.response("GET", "/transactions?type=expense&offset=1")["items"], [])
+        self.reverse(expense)
+        self.assertEqual(self.response("GET", "/transactions?status=reversed")["total"], 1)
+        self.response("GET", "/transactions?from=2026-12-01&to=2026-11-01", 422)
+
+    def test_standalone_credit_partial_and_full_repayments(self):
+        self.post("credit", customer_id=RAMESH, amount="125")
+        self.assertEqual(self.post("repayment", customer_id=RAMESH, amount="25", payment_method="upi")["balance"], "100.00")
+        self.assertEqual(self.post("repayment", customer_id=RAMESH, amount="100", payment_method="cash")["balance"], "0.00")
+        excess = self.draft("repayment", customer_id=RAMESH, amount="0.01", payment_method="cash")
+        self.assertEqual(self.confirm(excess, expected=409)["error"]["code"], "overpayment")
+        self.assertEqual(self.response("GET", "/transactions?type=sale")["total"], 0)
+        self.assertEqual(self.product()["stock_qty"], "25.000")
+        self.assertEqual(self.ledger()["total"], 3)
+
+    def test_stock_adjustments_reason_replay_and_rollback(self):
+        path = f"/products/{RICE}/adjustments"
+        data = {"confirmed": True, "quantity_delta": "2", "reason": "Count correction"}
+        posted = self.response("POST", path, data=data, key="adjust")
+        self.assertEqual(self.response("POST", path, data=data | {"quantity_delta": "2.000"}, key="adjust"), posted)
+        self.assertEqual(self.response("POST", path, 409, data | {"reason": "Different reason"}, key="adjust")
+                         ["error"]["code"], "idempotency_conflict")
+        self.response("POST", path, data=data | {"quantity_delta": "-2.500"}, key="adjust-negative")
+        self.response("POST", path, 422, data | {"reason": " "}, key="invalid")
+        before = self.counts()
+        self.response("POST", path, 409, data | {"quantity_delta": "-100"}, key="too-much")
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(self.product()["stock_qty"], "24.500")
+        move = self.response("GET", f"/products/{RICE}/stock-movements")["items"][0]
+        self.assertEqual((move["reason"], move["quantity_before"], move["quantity_after"]),
+                         ("Count correction", "27.000", "24.500"))
+        self.assert_reconciled()
+
+    def test_reversal_compensates_and_blocks_repaid_credit_and_duplicates(self):
+        sale = self.post("sale", payment_method="credit", customer_id=RAMESH, items=[line()])
+        repayment = self.post("repayment", payment_method="cash", customer_id=RAMESH, amount="40")
+        self.assertEqual(self.reverse(sale, 409)["error"]["code"], "reversal_blocked")
+        self.assertEqual(self.reverse(repayment)["balance"], "60.00")
+        self.reverse(sale, 422, reason=" ")
+        reversal = self.reverse(sale, key="reverse-sale")
+        self.assertEqual(self.reverse(sale, key="reverse-sale"), reversal)
+        self.assertEqual(self.reverse(sale, 409)["error"]["code"], "already_reversed")
+        self.assertEqual(self.reverse(reversal, 409)["error"]["code"], "already_reversed")
+        original, compensation = self.detail(sale), self.detail(reversal)
+        self.assertEqual(original["status"], "reversed")
+        self.assertEqual(original["reversal_id"], reversal["transaction_id"])
+        self.assertEqual(compensation["reversal_of"], sale["transaction_id"])
+        self.assertEqual(compensation["reversal_reason"], "Incorrect entry")
+        self.assertEqual(compensation["cash_received"], "0.00")
+        self.assertEqual(self.product()["stock_qty"], "25.000")
+        self.assertEqual(self.ledger()["balance"], "0.00")
+        self.assert_reconciled()
+
+    def test_validation_quantity_price_units_totals_and_unknown_cost(self):
+        self.response("POST", "/drafts", 422, {"type": "sale", "items": [line(quantity="0")]})
+        self.response("POST", "/drafts", 422, {"type": "sale", "items": [line(price=2.25)]})
+        self.response("POST", "/drafts", 422, {"type": "expense", "amount": "2.001"})
+        self.response("POST", "/drafts", 422, {"type": "expense", "business_date": "2026-02-30"})
+        self.confirm(self.draft("sale", payment_method="cash", items=[line(unit="pack")]), expected=422)
+        self.confirm(self.draft("sale", payment_method="credit", items=[line()]), expected=422)
+        self.confirm(self.draft("sale", payment_method="cash", items=[line(quantity="30")]), expected=409)
+        mismatch = self.draft("sale", payment_method="cash", items=[line()], amount="59")
+        self.assertEqual(mismatch["calculated_total"], "60.00")
+        self.assertFalse(mismatch["can_confirm"])
+        self.confirm(mismatch, expected=422)
+        self.response("PATCH", f"/products/{RICE}", data={"cost_price": None})
+        purchase = self.post("purchase", items=[line(price="40")])
+        self.assertIsNone(self.product()["cost_price"])
+        self.assertIsNone(self.detail(purchase)["cogs"])
+        sale = self.post("sale", payment_method="cash", items=[line(quantity="0.125", price="0.04")])
+        self.assertEqual(self.detail(sale)["amount"], "0.01")
+        self.assertIsNone(self.detail(sale)["gross_profit"])
+
+    def test_draft_review_version_session_cancel_expiry_and_safe_retry(self):
+        draft = self.draft("credit", customer_id=RAMESH)
+        self.assertIn("amount", draft["missing_fields"])
+        with TestClient(app) as other:
+            self.assertEqual(other.get(f"{API}/drafts/{draft['draft_id']}").status_code, 404)
+        path = f"/drafts/{draft['draft_id']}"
+        self.assertEqual(self.response("GET", path)["version"], 1)
+        edited = self.response("PATCH", path, data={"version": 1, "amount": "150"})
+        self.assertEqual(edited["version"], 2)
+        self.confirm(draft, expected=409)
+        self.confirm(edited, expected=400, confirmed=False)
+        self.confirm(edited, expected=422, confirmed="true")
+        self.assertEqual(self.ledger()["balance"], "0.00")
+        committed = self.confirm(edited, key="credit-retry")
+        self.post("repayment", customer_id=RAMESH, amount="100", payment_method="cash")
+        self.assertEqual(self.confirm(edited, key="credit-retry"), committed)
+        self.assertEqual(committed["balance"], "150.00")
+        self.confirm(edited, key="credit-retry", expected=409, version=1)
+        self.confirm(edited, key="different-confirm-key", expected=409)
+        cancelled = self.draft("credit", customer_id=RAMESH, amount="50")
+        self.response("POST", f"/drafts/{cancelled['draft_id']}/cancel")
+        self.confirm(cancelled, expected=409)
+        expired = self.draft("credit", customer_id=RAMESH, amount="30")
+        now = datetime.now(UTC)
+        with Session(self.db) as session, session.begin():
+            row = session.get(Draft, UUID(expired["draft_id"]))
+            row.created_at = now - timedelta(hours=2)
+            row.expires_at = now - timedelta(hours=1)
+        self.assertEqual(self.response("GET", f"/drafts/{expired['draft_id']}")["status"], "expired")
+        self.confirm(expired, expected=409)
+        self.assertEqual(self.ledger()["balance"], "50.00")
+
+    def test_origin_and_cross_shop_references(self):
+        self.response("POST", "/drafts", 403, {"type": "expense"}, headers={"Origin": "https://other.example"})
+        self.response("POST", "/drafts", 201, {"type": "expense"}, headers={"Origin": "http://testserver"})
+        with Session(self.db) as session, session.begin():
+            shop, product, customer = uuid4(), uuid4(), uuid4()
+            session.add(Shop(id=shop, name="Other shop"))
+            session.flush()
+            session.add_all([
+                Product(id=product, shop_id=shop, name="Other", normalized_name="other", category="Test",
+                        selling_price=1, unit="kg"),
+                Customer(id=customer, shop_id=shop, name="Other", normalized_name="other"),
+            ])
+        self.confirm(self.draft("sale", payment_method="cash", items=[line(str(product))]), expected=404)
+        self.confirm(self.draft("credit", customer_id=str(customer), amount="10"), expected=404)
+        self.response("PATCH", f"/customers/{customer}", 404, {"name": "Blocked"})
+        self.response("PATCH", f"/products/{product}", 404, {"name": "Blocked"})
+
+    def test_full_rollback_when_ledger_write_fails_and_retry_is_safe(self):
+        draft = self.draft("sale", payment_method="credit", customer_id=RAMESH, items=[line()])
+        before = self.counts()
+        with patch("app.services.posting.add_ledger", side_effect=RuntimeError("Injected write failure")):
+            failed = self.client.post(f"{API}/drafts/{draft['draft_id']}/confirm",
+                                      json={"confirmed": True, "version": draft["version"]},
+                                      headers={"Idempotency-Key": "rollback-key"})
+        self.assertEqual(failed.status_code, 500)
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(self.product()["stock_qty"], "25.000")
+        self.assertEqual(self.ledger()["balance"], "0.00")
+        self.confirm(draft, key="rollback-key")
+        self.assertEqual(self.product()["stock_qty"], "24.000")
+        self.assertEqual(self.ledger()["balance"], "60.00")
+
+    def parallel_confirm(self, *requests):
+        barrier = Barrier(len(requests), timeout=10)
+        cookies = dict(self.client.cookies)
+
+        def execute(request):
+            draft, key = request
+            with TestClient(app, cookies=cookies) as client:
+                barrier.wait()
+                result = client.post(f"{API}/drafts/{draft['draft_id']}/confirm",
+                                     json={"confirmed": True, "version": draft["version"]},
+                                     headers={"Idempotency-Key": key})
+                return result.status_code, result.json()
+
+        with ThreadPoolExecutor(max_workers=len(requests)) as workers:
+            return list(workers.map(execute, requests))
+
+    def test_concurrent_duplicate_key_posts_once(self):
+        draft = self.draft("sale", payment_method="cash", items=[line()])
+        first, second = self.parallel_confirm((draft, "same"), (draft, "same"))
+        self.assertEqual(first, second)
+        self.assertEqual(first[0], 200)
+        self.assertEqual(self.product()["stock_qty"], "24.000")
+        self.assertEqual(self.response("GET", "/transactions?type=sale")["total"], 1)
+
+    def test_concurrent_deductions_and_repayments_cannot_overspend(self):
+        one = self.draft("sale", payment_method="cash", items=[line(quantity="20")])
+        two = self.draft("sale", payment_method="cash", items=[line(quantity="20")])
+        results = sorted(self.parallel_confirm((one, "one"), (two, "two")), key=lambda pair: pair[0])
+        self.assertEqual([status for status, _ in results], [200, 409])
+        self.assertEqual(results[1][1]["error"]["code"], "insufficient_stock")
+        self.assertEqual(self.product()["stock_qty"], "5.000")
+        one = self.draft("repayment", customer_id=MEERA, amount="200", payment_method="upi")
+        two = self.draft("repayment", customer_id=MEERA, amount="200", payment_method="cash")
+        results = sorted(self.parallel_confirm((one, "three"), (two, "four")), key=lambda pair: pair[0])
+        self.assertEqual([status for status, _ in results], [200, 409])
+        self.assertEqual(results[1][1]["error"]["code"], "overpayment")
+        self.assertEqual(self.ledger(MEERA)["balance"], "50.00")
+        self.assert_reconciled()
+
+    def test_dashboard_uses_persisted_cost_and_excludes_reversed_effects(self):
+        path = f"/dashboard?from={DATE}&to={DATE}"
+        sale = self.post("sale", payment_method="credit", customer_id=RAMESH, amount="180",
+                         items=[line(RICE, "2", "60"), line(SUGAR)])
+        payment = self.post("repayment", customer_id=RAMESH, amount="100", payment_method="cash")
+        self.post("expense", amount="5", category="Transport", description="Cart")
+        self.response("PATCH", f"/products/{RICE}", data={"cost_price": "900"})
+        actual = self.response("GET", path)
+        self.assertEqual((actual["sales_revenue"], actual["credit_sales"], actual["cash_sales"]), ("180.00", "180.00", "0.00"))
+        self.assertEqual((actual["cash_received"], actual["repayments"], actual["outstanding_dues"]), ("100.00", "100.00", "330.00"))
+        self.assertEqual((actual["cogs"], actual["gross_profit"], actual["estimated_profit"]), ("124.00", "56.00", "51.00"))
+        self.assertEqual(actual["daily_series"][-1], {"business_date": DATE, "sales_revenue": "180.00"})
+        self.response("PATCH", f"/products/{RICE}", data={"cost_price": "40"})
+        self.reverse(payment)
+        self.reverse(sale)
+        actual = self.response("GET", path)
+        self.assertEqual((actual["sales_revenue"], actual["cash_received"], actual["cogs"], actual["gross_profit"]),
+                         ("0.00", "0.00", "0.00", "0.00"))
+        self.assertEqual(actual["outstanding_dues"], "250.00")
+        self.assertEqual(actual["estimated_profit"], "-5.00")
+        self.assertEqual(self.detail(sale)["cogs"], "124.00")
+
+    def test_dashboard_unknown_cost_purchases_and_profile(self):
+        self.response("PATCH", "/shop", data={"name": "Edited demo shop", "phone": "123"})
+        self.assertEqual(self.response("GET", "/shop")["name"], "Edited demo shop")
+        self.response("PATCH", "/shop", 422, {"timezone": "UTC"})
+        self.response("PATCH", f"/products/{RICE}", data={"cost_price": None})
+        self.post("purchase", items=[line(SUGAR, "1", "60")])
+        self.post("sale", payment_method="upi", items=[line(RICE)])
+        actual = self.response("GET", f"/dashboard?from={DATE}&to={DATE}")
+        self.assertEqual((actual["purchases"], actual["sales_revenue"], actual["upi_received"]), ("60.00", "60.00", "60.00"))
+        self.assertIsNone(actual["cogs"])
+        self.assertIsNone(actual["estimated_profit"])
+        self.response("GET", "/dashboard?from=2026-12-01&to=2026-11-01", 422)
+
+
+class DocumentationTest(TestCase):
+    def test_docs_and_openapi_paths(self):
+        with TestClient(app) as client:
+            for path in ("/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"):
+                self.assertEqual(client.get(API + path).status_code, 200)
+            schema = client.get(API + "/openapi.json").json()
+            self.assertIn("post", schema["paths"][API + "/drafts/{draft_id}/confirm"])
+            self.assertIn("get", schema["paths"][API + "/transactions"])

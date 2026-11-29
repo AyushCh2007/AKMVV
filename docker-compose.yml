@@ -1,0 +1,64 @@
+name: akmvv
+
+services:
+  frontend:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:${AKMVV_PORT:-8080}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  backend:
+    build: ./backend
+    environment:
+      PGHOST: db
+      PGDATABASE: ${POSTGRES_DB:-akmvv}
+      PGUSER: ${POSTGRES_USER:-akmvv}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-akmvv_demo}
+      SPEACHES_BASE_URL: http://speaches:8000
+      SPEACHES_MODEL: ${SPEACHES_MODEL:-Systran/faster-whisper-medium}
+      VOICE_MAX_SECONDS: ${VOICE_MAX_SECONDS:-30}
+      VOICE_MAX_BYTES: ${VOICE_MAX_BYTES:-10485760}
+      VOICE_MIN_SECONDS: ${VOICE_MIN_SECONDS:-0.45}
+      VOICE_QUIET_RMS: ${VOICE_QUIET_RMS:-0.006}
+      VOICE_SPEECH_RMS: ${VOICE_SPEECH_RMS:-0.015}
+      VOICE_CLIPPING_RATIO: ${VOICE_CLIPPING_RATIO:-0.04}
+      VOICE_NOISE_RATIO: ${VOICE_NOISE_RATIO:-0.85}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/v1/health/live', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-akmvv}
+      POSTGRES_USER: ${POSTGRES_USER:-akmvv}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-akmvv_demo}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  speaches:
+    image: ghcr.io/speaches-ai/speaches@sha256:21e3df06d842fb7802ab470dd77c25f0e8c0d22950e8d8c6ae886e851af53ef8
+    profiles: ["speech"]
+    environment:
+      WHISPER__INFERENCE_DEVICE: cpu
+      WHISPER__COMPUTE_TYPE: int8
+      WHISPER__CPU_THREADS: "6"
+      WHISPER__NUM_WORKERS: "1"
+    volumes:
+      - speech_cache:/home/ubuntu/.cache/huggingface/hub
+
+volumes:
+  db_data:
+  speech_cache:

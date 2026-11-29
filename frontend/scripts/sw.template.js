@@ -1,0 +1,32 @@
+const prefix = "akmvv-static-";
+const cacheName = prefix + "__CACHE_VERSION__";
+const staticUrls = new Set(__STATIC_URLS__);
+const shellRoute = /^\/(?:$|(?:inventory|khata|history|purchases|expenses|more|settings|shop|new)(?:\/|$))/;
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(caches.open(cacheName).then((cache) =>
+    cache.addAll([...staticUrls].map((url) => new Request(url, { cache: "reload" })))));
+  // Keep the current worker in charge until all of its app windows have closed.
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil((async () => {
+    const versions = await caches.keys();
+    await Promise.all(versions.filter((name) => name.startsWith(prefix) && name !== cacheName)
+      .map((name) => caches.delete(name)));
+    await self.clients.claim();
+  })());
+});
+
+self.addEventListener("fetch", (event) => {
+  const { request } = event;
+  const url = new URL(request.url);
+  if (request.method !== "GET" || url.origin !== self.location.origin) return;
+  const path = request.mode === "navigate" && shellRoute.test(url.pathname) ? "/index.html" :
+    !url.search && staticUrls.has(url.pathname) ? url.pathname : undefined;
+  if (!path) return;
+  event.respondWith((async () => {
+    const cache = await caches.open(cacheName);
+    return (await cache.match(path)) ?? fetch(request);
+  })());
+});

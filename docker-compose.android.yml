@@ -1,0 +1,8 @@
+services:
+  frontend:
+    ports:
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - ./frontend/android-https.conf:/etc/nginx/akmvv/android-https.conf:ro
+      - "${AKMVV_ANDROID_TLS_DIR:?Set AKMVV_ANDROID_TLS_DIR}/localhost.pem:/run/akmvv/localhost.pem:ro"
+      - "${AKMVV_ANDROID_TLS_DIR:?Set AKMVV_ANDROID_TLS_DIR}/localhost-key.pem:/run/akmvv/localhost-key.pem:ro"
