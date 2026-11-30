@@ -98,35 +98,37 @@ export function HistoryPage({ category }: { category?: "purchase" | "expense" })
   const title = category === "purchase" ? "Purchases" : category === "expense" ? "Expenses" : "Transaction history";
   return <>
     <Header title={title} actions={category && <Action to={`/new/${category}`}><Plus aria-hidden /> New {category}</Action>} />
-    <div className="stack">
+    <div className={`stack ${category === "expense" ? "cashflow-layout" : ""}`}>
       {category && <>
         {totals.loading && <Loading />}
         <ErrorNotice error={totals.error} retry={totals.retry} />
-        {totals.data && <Card className="tint-panel"><p>{category === "purchase" ? "Purchases this month" : "Today’s expenses"}</p>
+        {totals.data && <Card className={category === "expense" ? "cashflow-summary" : "tint-panel"}><p>{category === "purchase" ? "Purchases this month" : "Today’s expenses"}</p>
           <strong className="metric-value">{money(category === "purchase" ? totals.data.purchases : totals.data.expenses)}</strong>
         </Card>}
       </>}
-      <Field label="Search transactions"><input type="search" maxLength={120} placeholder="Find a transaction" value={search}
-        onChange={(e) => { setSearch(e.target.value); setOffset(0); }} /></Field>
-      {!category && <div role="group" aria-label="Transaction type" className="actions history-filters">
-        {(["", ...Object.keys(kinds)] as (Kind | "")[]).map((type) => <Button key={type} tone={type === filter ? "primary" : "secondary"}
-          aria-pressed={type === filter} onClick={() => { setFilter(type); setOffset(0); }}>{type ? kinds[type] : "All"}</Button>)}
-      </div>}
-      <details className="card"><summary className="filter-summary">Date and status filters</summary>
-        <div className="filter-grid pt-2">
-          <Field label="From date"><input type="date" value={range.from} onChange={(e) => { setRange({ ...range, from: e.target.value }); setOffset(0); }} /></Field>
-          <Field label="To date"><input type="date" value={range.to} onChange={(e) => { setRange({ ...range, to: e.target.value }); setOffset(0); }} /></Field>
-          <Field label="Status"><select value={range.status} onChange={(e) => { setRange({ ...range, status: e.target.value }); setOffset(0); }}>
-            <option value="">All records</option><option value="posted">Posted</option><option value="reversed">Reversed</option>
-          </select></Field>
-        </div>
-      </details>
-      {!category && <CsvExport filters={query(filters)} />}
+      <Card className="stack filter-panel">
+        <Field label="Search transactions"><input type="search" maxLength={120} placeholder="Find a transaction" value={search}
+          onChange={(e) => { setSearch(e.target.value); setOffset(0); }} /></Field>
+        {!category && <div role="group" aria-label="Transaction type" className="actions history-filters">
+          {(["", ...Object.keys(kinds)] as (Kind | "")[]).map((type) => <Button key={type} tone={type === filter ? "primary" : "secondary"}
+            aria-pressed={type === filter} onClick={() => { setFilter(type); setOffset(0); }}>{type ? kinds[type] : "All"}</Button>)}
+        </div>}
+        <details className="filter-disclosure"><summary className="filter-summary">Date and status filters</summary>
+          <div className="filter-grid pt-2">
+            <Field label="From date"><input type="date" value={range.from} onChange={(e) => { setRange({ ...range, from: e.target.value }); setOffset(0); }} /></Field>
+            <Field label="To date"><input type="date" value={range.to} onChange={(e) => { setRange({ ...range, to: e.target.value }); setOffset(0); }} /></Field>
+            <Field label="Status"><select value={range.status} onChange={(e) => { setRange({ ...range, status: e.target.value }); setOffset(0); }}>
+              <option value="">All records</option><option value="posted">Posted</option><option value="reversed">Reversed</option>
+            </select></Field>
+          </div>
+        </details>
+        {!category && <CsvExport filters={query(filters)} />}
+      </Card>
       {page.loading && <Loading />}
       <ErrorNotice error={page.error} retry={page.retry} />
       {page.data && <>
         {!page.data.items.length && <Empty>No transactions match these filters.</Empty>}
-        {page.data.items.map((record) => <TransactionRow key={record.id} record={record} />)}
+        <div className="record-list">{page.data.items.map((record) => <TransactionRow key={record.id} record={record} />)}</div>
         <Pager {...page.data} onPage={setOffset} />
       </>}
     </div>

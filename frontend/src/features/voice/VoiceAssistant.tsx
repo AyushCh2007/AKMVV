@@ -332,7 +332,7 @@ export function VoiceAssistant({ context, onClose }: { context?: RepaymentContex
         {stage === "processing" && <p className="voice-working">Transcribing…</p>}
         {feedback && <p>{feedback}</p>}
       </div>
-      {stage === "listening" && <div className="stack">
+      {stage === "listening" && <div className="stack voice-signal">
         <div className="flex justify-between"><span>Microphone level</span><span>{Math.floor(duration)} / {config.data?.max_seconds}s</span></div>
         <meter className="voice-meter" aria-label="Microphone level" min={0} max={1} value={Math.min(1, level * 5)} />
       </div>}
@@ -345,7 +345,7 @@ export function VoiceAssistant({ context, onClose }: { context?: RepaymentContex
       {poorAttempts > 0 && config.data && <Notice>{retriesLeft > 0
         ? `${retriesLeft} recording ${retriesLeft === 1 ? "retry" : "retries"} remaining.`
         : "Recording retries are exhausted. Continue with manual entry."}</Notice>}
-      {!draft && !query && showTranscript && <div className="stack">
+      {!draft && !query && showTranscript && <div className="stack transcript-panel">
         {recorded && <p>Whisper heard <strong dir="auto">{recorded}</strong></p>}
         <Field label="Review transcript"><textarea rows={3} maxLength={2000} disabled={busy || busyRecording}
           aria-invalid={Boolean(transcript.trim()) && !transcriptReady}
@@ -399,7 +399,7 @@ export function VoiceAssistant({ context, onClose }: { context?: RepaymentContex
         {answer && <Button tone="secondary" disabled={busy || busyRecording || cannotCorrect} onClick={applyCorrection}>Apply correction</Button>}
       </div>}
       <div className="actions">
-        {!busyRecording && canRecord && <Button disabled={busy} onClick={() => void beginRecording()}>
+        {!busyRecording && canRecord && <Button className="record-button" disabled={busy} onClick={() => void beginRecording()}>
           <Mic aria-hidden />{pending ? "Record correction" : "Start recording"}
         </Button>}
         {stage === "listening" && <Button onClick={stopRecording}><Square aria-hidden /> Stop recording</Button>}

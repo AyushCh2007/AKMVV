@@ -13,7 +13,7 @@ after(async () => {
   await browser?.close();
 });
 
-for (const [width, height, columns] of [[360, 844, 2], [1440, 900, 3]]) {
+for (const [width, height, columns] of [[360, 844, 3], [1440, 900, 3]]) {
   test(`Home renders at ${width}px without horizontal overflow`, async () => {
     const page = await browser.newPage({ viewport: { width, height } });
     try {

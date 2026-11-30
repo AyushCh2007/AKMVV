@@ -4,7 +4,7 @@ import { Home } from "../features/dashboard/Home";
 import { HistoryPage, TransactionPage } from "../features/history/History";
 import { More, Settings, ShopProfile } from "../features/settings/More";
 import { DraftEditor, ResumeDraft } from "../features/transactions/DraftEditor";
-import type { DraftKind, RepaymentContext, Shop } from "../lib/contracts";
+import type { DraftKind, RepaymentContext } from "../lib/contracts";
 import { Action, Header } from "../components/ui";
 import { useAddress } from "./navigation";
 import { Shell } from "./Shell";
@@ -12,14 +12,14 @@ import { Shell } from "./Shell";
 export function App() {
   const address = useAddress();
   const [path] = address.split("?");
-  return <Shell address={address}>{(shop, openVoice, refreshShop) => <View key={address} path={path} address={address}
-    shop={shop} openVoice={openVoice} refreshShop={refreshShop} />}</Shell>;
+  return <Shell address={address}>{(openVoice, refreshShop) => <View key={address} path={path} address={address}
+    openVoice={openVoice} refreshShop={refreshShop} />}</Shell>;
 }
 
-function View({ path, address, refreshShop, shop, openVoice }: {
-  path: string; address: string; refreshShop: () => void; shop?: Shop; openVoice: (context?: RepaymentContext) => void;
+function View({ path, address, refreshShop, openVoice }: {
+  path: string; address: string; refreshShop: () => void; openVoice: (context?: RepaymentContext) => void;
 }) {
-  if (path === "/") return <Home shop={shop} openVoice={openVoice} />;
+  if (path === "/") return <Home openVoice={openVoice} />;
   if (path === "/inventory") return <Inventory initialLowStock={new URLSearchParams(address.split("?")[1]).get("low_stock") === "true"} />;
   if (path === "/inventory/new") return <ProductEditor />;
   if (path === "/khata") return <Khata />;

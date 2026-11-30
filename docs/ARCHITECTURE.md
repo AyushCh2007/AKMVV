@@ -65,3 +65,26 @@ The requesting tab reloads once after the requested worker becomes its controlle
 Browser network events and the same-origin database readiness check gate the business views, API client and audio uploader. Financial data is hidden during outages and fetched again on reconnect. Existing session storage retains draft and idempotency state, and the user still confirms explicitly. The API returns `Cache-Control: no-store` through Nginx. There is no mutation queue or background sync.
 
 The separate Android Compose overlay adds a loopback-only HTTPS listener to Nginx. The USB reverse tunnel reaches that same origin on Android and backend requests carry the HTTPS scheme. The default Compose file keeps the frontend on Windows loopback and leaves the other services unpublished. [Local Android setup](../README.md#install-the-pwa-and-test-android)
+
+## Final release architecture
+
+The v1.0.0 application uses the Midnight Neo-Kirana responsive interface. The visual redesign preserves the existing API contracts, database schema, transaction services and confirmation safeguards.
+
+```mermaid
+flowchart TD
+    U[Merchant] --> P[React PWA]
+    P --> N[Nginx same-origin proxy]
+    N --> F[FastAPI]
+    F --> V[Voice parser and clarification]
+    F --> S[Optional local Speaches]
+    F --> T[Transaction and reporting services]
+    V --> T
+    T --> D[(PostgreSQL)]
+    S --> F
+```
+
+Speech recognition produces an editable transcript rather than a financial transaction. The merchant reviews the interpreted fields and explicitly confirms a draft. The backend validates the current catalog, stock and customer balance before committing atomic financial effects.
+
+Read-only voice queries and CSV exports use separate read paths. Neither creates financial transactions. The service worker caches static application assets, not financial API responses.
+
+The final release candidate passed 79 backend tests and 47 browser tests. The deployment remains a local single-shop demonstration without authentication.

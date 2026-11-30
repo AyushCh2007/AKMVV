@@ -7,7 +7,7 @@ let browser;
 before(async () => { browser = await chromium.launch({ channel: process.env.AKMVV_BROWSER_CHANNEL ?? "msedge" }); });
 after(async () => browser?.close());
 
-for (const width of [360, 390, 768, 1440]) {
+for (const width of [360, 390, 768, 1024, 1440]) {
   test(`shop routes and History filters fit at ${width}px`, async () => {
     const page = await browser.newPage({ viewport: { width, height: 844 } });
     try {

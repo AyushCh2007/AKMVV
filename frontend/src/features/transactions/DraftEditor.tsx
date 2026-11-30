@@ -95,8 +95,8 @@ function ItemsEditor({ items, change, products, purchase, voice }: {
             <select required={Boolean(voice)} value={item.unit ?? (voice ? "" : product?.unit) ?? ""} onChange={(e) => update(index, {
               ...item, unit: (e.target.value || null) as Unit | null, unit_price: null,
             })}>
-              {!product && <option value="">Select product</option>}
-              {voice && product && <option value="">Choose a unit</option>}
+              {!product && <option value="">Pick item</option>}
+              {voice && product && <option value="">Pick unit</option>}
               {unitsFor(product?.unit).map((unit) => <option key={unit}>{unit}</option>)}
             </select>
           </Field>
@@ -291,7 +291,7 @@ export function DraftEditor({ kind, customerId, initialDraft, startEditing, onCo
   if (receipt) return <div className="form-page stack"
     data-reloadable-receipt={restore<Posted>(`${slot}:receipt`)?.transaction_id === receipt.transaction_id ? "" : undefined}>
     <Header title="Transaction saved" />
-    <Card className="stack"><div className="success-icon"><Check aria-hidden /></div>
+    <Card className="stack receipt-panel"><div className="success-icon"><Check aria-hidden /></div>
       <h2 tabIndex={-1} ref={headline}>Saved successfully</h2>
       <p role="status">{feedbackText(receiptFeedback(kind, receipt, completed.data), mode)}</p>
       {receipt.balance !== null && <p>Outstanding balance {money(receipt.balance)}</p>}
@@ -306,7 +306,7 @@ export function DraftEditor({ kind, customerId, initialDraft, startEditing, onCo
     </Card>
   </div>;
 
-  return <div className="form-page">
+  return <div className={`form-page ${kind === "sale" && !reviewing ? "pos-page" : ""}`}>
     <Header title={reviewing ? `Review ${kind === "credit" ? "credit" : kind}` : draftTitles[kind]} back={posting.attempt ? undefined : back} />
     <Card className="stack">
       <ErrorNotice error={reviewError} />
@@ -340,7 +340,7 @@ export function DraftEditor({ kind, customerId, initialDraft, startEditing, onCo
             {voice?.price_sources[index] && <small className="block">{{
               catalog: "Catalog price", spoken: "Spoken price", spoken_total: "Unit cost from spoken total",
             }[voice.price_sources[index]]}</small>}</div>
-          <span>{linePaise(item) === null ? "—" : money(paiseText(linePaise(item)!))}</span>
+          <span className="entry-value">{linePaise(item) === null ? "—" : money(paiseText(linePaise(item)!))}</span>
         </div>)}
         {voice && draft.payload.items && draft.payload.amount && <p>Stated total {money(draft.payload.amount)}</p>}
         <div className="review-total"><strong>Total</strong><strong>{money(draft.calculated_total)}</strong></div>
@@ -354,8 +354,8 @@ export function DraftEditor({ kind, customerId, initialDraft, startEditing, onCo
           </Button>
         </div>
       </> : <form className="stack" onSubmit={(event) => void review(event)}>
-        <fieldset className="stack" disabled={!active || Boolean(posting.attempt)}>
-          {payload.items && <>
+        <fieldset className={`stack ${kind === "sale" ? "pos-fields" : ""}`} disabled={!active || Boolean(posting.attempt)}>
+          {payload.items && <div className="stack">
             <div className="form-grid two">
               <Field label={dateLabel}><input type="date" required value={payload.business_date ?? ""} onChange={(e) => change("business_date", e.target.value || null)} /></Field>
               {kind === "purchase" && <Field label="Supplier (optional)"><input maxLength={120} value={payload.supplier_name ?? ""} onChange={(e) => change("supplier_name", e.target.value || null)} /></Field>}
@@ -366,37 +366,40 @@ export function DraftEditor({ kind, customerId, initialDraft, startEditing, onCo
             {voice && <Field label="Stated total (₹)" hint="Leave blank to use the calculated line total.">
               <input inputMode="decimal" pattern={decimalMoney} value={payload.amount ?? ""} onChange={(e) => change("amount", e.target.value || null)} />
             </Field>}
-          </>}
-          <div className="form-grid two">
-            {(kind === "sale" || kind === "repayment") && <Field label="Payment method"><select required
-              value={payload.payment_method ?? (voice ? "" : "cash")} onChange={(e) => change("payment_method", (e.target.value || null) as Payment | null)}>
-              {voice && <option value="">Choose a payment method</option>}
-              <option value="cash">Cash</option><option value="upi">UPI</option>{kind === "sale" && <option value="credit">Credit</option>}
-            </select></Field>}
-            {needsCustomer && <Field label="Customer" hint={kind === "repayment" && customer ? `Outstanding balance ${money(customer.balance)}` : undefined}>
-              <select required value={payload.customer_id ?? ""} onChange={(e) => change("customer_id", e.target.value || null)}>
-                <option value="">Choose a customer</option>
-                {customer && !customerOptions.data.some((one) => one.id === customer.id) && <option value={customer.id}>{customer.name}</option>}
-                {customerOptions.data.map((person) => <option key={person.id} value={person.id}>{person.name}
-                  {voice && customerOptions.data.some((one) => one.id !== person.id && one.name === person.name) ? ` · ${person.id.slice(0, 8)}` : ""}
-                </option>)}
-              </select>
+          </div>}
+          <div className={`stack ${kind === "sale" ? "settlement-panel" : ""}`}>
+            {kind === "sale" && <h2>Payment and total</h2>}
+            <div className="form-grid two">
+              {(kind === "sale" || kind === "repayment") && <Field label="Payment method"><select required
+                value={payload.payment_method ?? (voice ? "" : "cash")} onChange={(e) => change("payment_method", (e.target.value || null) as Payment | null)}>
+                {voice && <option value="">Choose a payment method</option>}
+                <option value="cash">Cash</option><option value="upi">UPI</option>{kind === "sale" && <option value="credit">Credit</option>}
+              </select></Field>}
+              {needsCustomer && <Field label="Customer" hint={kind === "repayment" && customer ? `Outstanding balance ${money(customer.balance)}` : undefined}>
+                <select required value={payload.customer_id ?? ""} onChange={(e) => change("customer_id", e.target.value || null)}>
+                  <option value="">Choose a customer</option>
+                  {customer && !customerOptions.data.some((one) => one.id === customer.id) && <option value={customer.id}>{customer.name}</option>}
+                  {customerOptions.data.map((person) => <option key={person.id} value={person.id}>{person.name}
+                    {voice && customerOptions.data.some((one) => one.id !== person.id && one.name === person.name) ? ` · ${person.id.slice(0, 8)}` : ""}
+                  </option>)}
+                </select>
+              </Field>}
+              {kind === "expense" && <Field label="Expense category"><input required maxLength={120} value={payload.category ?? ""} onChange={(e) => change("category", e.target.value || null)} /></Field>}
+              {!payload.items && <Field label="Amount (₹)"><input required inputMode="decimal" pattern={decimalMoney} value={payload.amount ?? ""} onChange={(e) => change("amount", e.target.value || null)} /></Field>}
+              {!payload.items && <Field label={dateLabel}><input type="date" required value={payload.business_date ?? ""} onChange={(e) => change("business_date", e.target.value || null)} /></Field>}
+            </div>
+            {needsCustomer && <ErrorNotice error={customerOptions.error} retry={customerOptions.retry} />}
+            {(kind === "expense" || kind === "credit") && <Field label={kind === "expense" ? "Description" : "Description (optional)"}>
+              <textarea required={kind === "expense"} maxLength={500} value={payload.description ?? ""} onChange={(e) => change("description", e.target.value || null)} />
             </Field>}
-            {kind === "expense" && <Field label="Expense category"><input required maxLength={120} value={payload.category ?? ""} onChange={(e) => change("category", e.target.value || null)} /></Field>}
-            {!payload.items && <Field label="Amount (₹)"><input required inputMode="decimal" pattern={decimalMoney} value={payload.amount ?? ""} onChange={(e) => change("amount", e.target.value || null)} /></Field>}
-            {!payload.items && <Field label={dateLabel}><input type="date" required value={payload.business_date ?? ""} onChange={(e) => change("business_date", e.target.value || null)} /></Field>}
+            {kind === "credit" && <Notice>Use standalone credit for dues that were recorded separately from a sale.</Notice>}
+            {(kind === "credit" || kind === "repayment") && afterBalance !== null && (
+              afterBalance < 0 ? <Notice>This amount exceeds the currently displayed outstanding balance.</Notice>
+                : <div className="review-total"><strong>{kind === "repayment" ? "Remaining balance" : "Balance preview"}</strong>
+                  <strong>{money(paiseText(afterBalance))}</strong></div>
+            )}
+            {quote !== null && <div className="review-total"><strong>Total</strong><strong>{money(quote)}</strong></div>}
           </div>
-          {needsCustomer && <ErrorNotice error={customerOptions.error} retry={customerOptions.retry} />}
-          {(kind === "expense" || kind === "credit") && <Field label={kind === "expense" ? "Description" : "Description (optional)"}>
-            <textarea required={kind === "expense"} maxLength={500} value={payload.description ?? ""} onChange={(e) => change("description", e.target.value || null)} />
-          </Field>}
-          {kind === "credit" && <Notice>Use standalone credit for dues that were recorded separately from a sale.</Notice>}
-          {(kind === "credit" || kind === "repayment") && afterBalance !== null && (
-            afterBalance < 0 ? <Notice>This amount exceeds the currently displayed outstanding balance.</Notice>
-              : <div className="review-total"><strong>{kind === "repayment" ? "Remaining balance" : "Balance preview"}</strong>
-                <strong>{money(paiseText(afterBalance))}</strong></div>
-          )}
-          {quote !== null && <div className="review-total"><strong>Total</strong><strong>{money(quote)}</strong></div>}
         </fieldset>
         <div className="actions"><Button tone="secondary" disabled={!active} onClick={() => void cancel()}>{draft ? "Cancel draft" : "Cancel"}</Button>
           <Button type="submit" disabled={!active || expired || stale}>{busy ? "Preparing review…" : "Review transaction"}</Button></div>

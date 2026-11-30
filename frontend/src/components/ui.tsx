@@ -53,7 +53,7 @@ export function Loading() {
 export function Empty({ children }: { children: ReactNode }) {
   return <div className="empty">{children}</div>;
 }
-export function Badge({ children, tone = "rose" }: { children: ReactNode; tone?: "rose" | "success" | "muted" | "warning" }) {
+export function Badge({ children, tone = "info" }: { children: ReactNode; tone?: "info" | "success" | "muted" | "warning" }) {
   return <span className={`badge badge-${tone}`}>{children}</span>;
 }
 export function DataTable({ label, columns, rows }: { label: string; columns: string[]; rows: ReactNode[][] }) {

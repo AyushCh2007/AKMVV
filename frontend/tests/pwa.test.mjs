@@ -38,7 +38,7 @@ test("production manifest, PNG icons, install guidance and supported installatio
     const manifest = await manifestReply.json();
     assert.deepEqual([manifest.name, manifest.short_name, manifest.id, manifest.start_url,
       manifest.scope, manifest.display, manifest.theme_color, manifest.background_color],
-    ["AKMVV", "AKMVV", "/", "/", "/", "standalone", "#984b58", "#fff9f5"]);
+    ["AKMVV", "AKMVV", "/", "/", "/", "standalone", "#171b26", "#0f131d"]);
     assert.deepEqual(manifest.icons.map(({ purpose, sizes }) => [purpose, sizes]),
       [["any", "192x192"], ["any", "512x512"], ["maskable", "512x512"]]);
     for (const icon of manifest.icons) {

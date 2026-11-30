@@ -165,7 +165,7 @@ test("mobile navigation, keyboard focus, unavailable voice, loading, retry and e
     }
     await page.getByRole("link", { name: /Settings/ }).click();
     await page.getByRole("heading", { name: "Voice preferences" }).waitFor();
-    assert.equal(await page.getByText("Deferred", { exact: true }).count(), 1);
+    assert.equal(await page.getByText("Reset unavailable", { exact: true }).count(), 1);
     await page.getByRole("button", { name: "Spoken feedback off" }).waitFor();
     const touch = await nav.getByRole("link", { name: "Inventory", exact: true }).boundingBox();
     assert.ok(touch.width >= 48 && touch.height >= 48);
@@ -337,7 +337,7 @@ test("desktop catalog edits and reviewed stock adjustment persist", { skip: !all
     await page.getByRole("button", { name: "Save customer" }).click();
     await page.getByText("012345").waitFor();
     await open(page, "/shop", "Shop profile");
-    const shopName = await page.getByLabel("Shop name").inputValue();
+    const shopName = (await json(page, "/shop")).name;
     await page.getByLabel("Shop name").fill("Ayush Kirana verification");
     await page.getByRole("button", { name: "Save shop profile" }).click();
     await page.getByText("Shop profile saved.").waitFor();
@@ -345,6 +345,7 @@ test("desktop catalog edits and reviewed stock adjustment persist", { skip: !all
     await page.getByLabel("Shop name").fill(shopName);
     await page.getByRole("button", { name: "Save shop profile" }).click();
     await page.getByText("Shop profile saved.").waitFor();
+    assert.equal((await json(page, "/shop")).name, shopName);
   } finally { await page.close(); }
 });
 

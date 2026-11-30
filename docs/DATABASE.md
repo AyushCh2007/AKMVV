@@ -36,3 +36,55 @@ Backend startup applies Alembic under a transaction-scoped advisory lock, then s
 `AKMVV_SEED_MODE=rich` is the default for a fresh database. It generates 90 consecutive Asia/Kolkata business dates using pseudorandom seed `61407`. The optional `AKMVV_SEED_REFERENCE_DATE` sets the last business date. Opening inventory has an audit movement for every product. Purchases, sales, expenses, credits and repayments use the shared posting service. Both reversals use the existing reversal service. Internal seed timestamps set the business and audit chronology, and no schema change is needed. All records and purchase suppliers are fictional. Shop and customer contact fields are blank. Verify a fresh run with `python -m app.core.verify_demo_seed`.
 
 `AKMVV_SEED_MODE=minimal` keeps the original fixtures: Rice (25 kg), Sugar (15 kg), Assam Tea (12 packs), Ramesh (₹0), Meera Joshi (₹250), three opening stock movements and one standalone credit entry. The mandatory ₹180 sale and ₹100 repayment are posted through the existing workflow in acceptance tests. Start a new Compose project for a fresh seed. The app preserves the existing project and its database volume.
+
+## Final release schema status
+
+The v1.0.0 release candidate uses Alembic revision 0005. Migration head validation and schema drift checks passed.
+
+The eight implemented tables are:
+
+- shops
+- products
+- customers
+- transactions
+- transaction_items
+- stock_movements
+- khata_entries
+- drafts
+
+Supplier management and a separate product alias table remain deferred. They are not implemented database tables.
+
+### Entity relationships
+
+```mermaid
+erDiagram
+    shops ||--o{ products : owns
+    shops ||--o{ customers : owns
+    shops ||--o{ transactions : owns
+    shops ||--o{ drafts : owns
+    customers o|--o{ transactions : associated_with
+    transactions ||--o{ transaction_items : contains
+    products ||--o{ transaction_items : references
+    transactions ||--o{ stock_movements : records
+    products ||--o{ stock_movements : tracks
+    transactions ||--o{ khata_entries : records
+    customers ||--o{ khata_entries : holds
+    transactions o|--o| drafts : committed_from
+```
+
+### Final physical acceptance reconciliation
+
+| Record | Verified result |
+|---|---|
+| Rice opening stock | 25 kg |
+| Rice final stock | 23 kg |
+| Sugar opening stock | 15 kg |
+| Sugar final stock | 14 kg |
+| Credit sale | INR 180.00 |
+| Cash repayment | INR 100.00 |
+| Customer outstanding | INR 80.00 |
+| Manual expense | INR 10.00 |
+| Offline rehearsal expense | INR 11.00, not posted |
+| New posted transactions | 3 |
+
+The repayment created no stock movements. The offline rehearsal draft remained pending and uncommitted in the final inspected database. No unintended financial posting was observed.

@@ -1,4 +1,4 @@
-import { Plus, UserRound } from "lucide-react";
+import { BookOpen, Plus, UserRound } from "lucide-react";
 import { useRef, useState } from "react";
 import { Link, navigate } from "../../app/navigation";
 import { Action, Badge, Button, Card, Empty, ErrorNotice, Field, Header, Loading, Notice, Pager } from "../../components/ui";
@@ -15,7 +15,7 @@ export function Khata() {
   return <>
     <Header title="Digital Khata" actions={<Action to="/khata/new"><Plus aria-hidden /> Add customer</Action>} />
     <div className="stack">
-      <Card className="tint-panel"><div className="text-sm">Total outstanding dues</div>
+      <Card className="balance-panel"><div className="flex items-center gap-2 text-sm"><BookOpen aria-hidden size={18} />Total outstanding dues</div>
         {totals.data ? <strong className="metric-value" data-testid="khata-total">{money(totals.data.outstanding_dues)}</strong> : totals.loading && <p role="status">Loading dues…</p>}
         <ErrorNotice error={totals.error} retry={totals.retry} />
       </Card>
@@ -25,11 +25,19 @@ export function Khata() {
       <ErrorNotice error={page.error} retry={page.retry} />
       {page.data && <>
         {!page.data.items.length && <Empty>{search ? "No customers match your search." : "No customers yet."}</Empty>}
-        {page.data.items.map((item) => <Link className="entry-row" key={item.id} href={`/khata/${item.id}`}>
-          <div className="flex min-w-0 items-center gap-3"><span className="icon-tile"><UserRound aria-hidden /></span>
-            <div><strong>{item.name}</strong><small>{item.phone ?? "Customer ledger"}</small></div>
-          </div><span className="entry-value font-semibold text-primary">{money(item.balance)}</span>
-        </Link>)}
+        {page.data.items.length > 0 && <div className="record-list catalog-records">
+          <div className="catalog-columns" aria-hidden><span>Customer</span><span>Status</span><span>Balance</span></div>
+          {page.data.items.map((item) => {
+            const settled = /^0(?:\.0+)?$/.test(item.balance);
+            return <Link className="entry-row customer-row" key={item.id} href={`/khata/${item.id}`}>
+              <div className="catalog-primary"><span className="icon-tile"><UserRound aria-hidden /></span>
+                <div><strong>{item.name}</strong><small>{item.phone ?? "Customer ledger"}</small></div>
+              </div>
+              <div className="catalog-detail"><Badge tone={settled ? "success" : "warning"}>{settled ? "Settled" : "Outstanding"}</Badge></div>
+              <span className={`entry-value ${settled ? "balance-settled" : "balance-due"}`}>{money(item.balance)}</span>
+            </Link>;
+          })}
+        </div>}
         <Pager {...page.data} onPage={setOffset} />
       </>}
     </div>
@@ -48,7 +56,7 @@ export function CustomerLedger({ id }: { id: string }) {
       <ErrorNotice error={customer.error} retry={customer.retry} />
       {customer.data && <Card className="stack">
         <h2>{customer.data.name}</h2>
-        <div>
+        <div className="ledger-balance">
           <div className="text-sm text-secondary">Outstanding balance</div>
           <strong className="metric-value" data-testid="customer-balance">{money(ledger.data?.balance ?? customer.data.balance)}</strong>
         </div>
@@ -67,7 +75,8 @@ export function CustomerLedger({ id }: { id: string }) {
         {!ledger.data.items.length && <Empty>No ledger entries yet.</Empty>}
         {ledger.data.items.map((entry) => <Link className="entry-row" key={entry.id} href={`/history/${entry.transaction_id}`}>
           <span><strong>{label(entry.reason)}</strong><small>{day(entry.created_at)}</small></span>
-          <span className="entry-value">{entry.amount_delta.startsWith("-") ? "" : "+"}{money(entry.amount_delta)}</span>
+          <span className={`entry-value ${entry.amount_delta.startsWith("-") ? "ledger-repayment" : "balance-due"}`}>
+            {entry.amount_delta.startsWith("-") ? "" : "+"}{money(entry.amount_delta)}</span>
         </Link>)}
         <Pager {...ledger.data} onPage={setOffset} />
       </>}

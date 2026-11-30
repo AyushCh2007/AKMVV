@@ -1,17 +1,17 @@
-import { Mic } from "lucide-react";
+import { ArrowRight, BookOpen, Mic, Package, PackagePlus, Receipt, ShoppingCart } from "lucide-react";
 import { Link } from "../../app/navigation";
 import { Action, Button, Card, Empty, ErrorNotice, Header, Loading } from "../../components/ui";
 import { useResource } from "../../lib/api";
-import type { Dashboard, Shop } from "../../lib/contracts";
+import type { Dashboard } from "../../lib/contracts";
 import { day, money } from "../../lib/format";
 import { TransactionRow } from "../history/History";
 
-function Metric({ label, value, detail, receipt, test, primary = false }: {
-  label: string; value: string | null; detail?: string; receipt?: string; test?: string; primary?: boolean;
+function Metric({ label, value, detail, receipt, test, tone }: {
+  label: string; value: string | null; detail?: string; receipt?: string; test?: string; tone?: "sales" | "profit";
 }) {
-  return <div className={`card dashboard-metric ${primary ? "dashboard-sales" : ""}`}>
+  return <div className={`card dashboard-metric ${tone === "sales" ? "dashboard-sales" : ""}`} data-metric={tone}>
     <dt>{label}</dt><dd className="metric-value" data-testid={test}>{money(value)}</dd>
-    {receipt && <dd className="mobile-sales-receipt">{receipt}</dd>}
+    {receipt && <dd className="metric-detail">{receipt}</dd>}
     {detail && <dd className="metric-detail">{detail}</dd>}
   </div>;
 }
@@ -41,7 +41,7 @@ function Details({ data }: { data: Dashboard }) {
     ["UPI received", data.upi_received], ["Purchases", data.purchases],
     ["Cost of goods sold", data.cogs, "dashboard-cogs"], ["Gross profit", data.gross_profit, "dashboard-gross"],
   ] as const;
-  return <details className="card">
+  return <details className="card dashboard-breakdown">
     <summary className="filter-summary">Sales and profit breakdown</summary>
     <dl className="detail-data">
       {rows.map(([title, value, test]) => <div key={title}><dt>{title}</dt><dd data-testid={test}>{money(value)}</dd></div>)}
@@ -50,52 +50,58 @@ function Details({ data }: { data: Dashboard }) {
   </details>;
 }
 
-export function Home({ shop, openVoice }: { shop?: Shop; openVoice: () => void }) {
+export function Home({ openVoice }: { openVoice: () => void }) {
   const data = useResource<Dashboard>("/dashboard");
   const salesReceipts = data.data ? `${money(data.data.cash_sales)} cash · ${money(data.data.upi_sales)} UPI sales` : undefined;
   return <div className="dashboard-layout">
-    <div className="stack dashboard-main">
+    <div className="dashboard-heading">
       <Header title="Home">
-        {shop && <p className="desktop-greeting">Here’s your shop at a glance, {shop.name}.</p>}
         {data.data && <p className="text-sm text-secondary">{day(data.data.today, {
           weekday: "long", day: "numeric", month: "long", year: "numeric",
         })}</p>}
       </Header>
       {data.loading && <Loading />}
       <ErrorNotice error={data.error} retry={data.retry} />
-      {data.data && <dl aria-label="Shop metrics" className="dashboard-metrics">
-        <Metric label="Today’s sales" value={data.data.sales_revenue} primary test="dashboard-sales"
-          receipt={salesReceipts} detail={`${money(data.data.credit_sales)} sold on credit`} />
-        <Metric label="Expenses" value={data.data.expenses} test="dashboard-expenses" />
-        <Metric label="Estimated profit" value={data.data.estimated_profit} test="dashboard-estimated" detail="After COGS and expenses" />
-      </dl>}
-      {salesReceipts && <p className="desktop-receipt text-sm text-secondary">{salesReceipts}</p>}
-      <div className="quick-actions">
-        <Action to="/new/sale" tone="secondary">Sale</Action>
-        <Action to="/new/purchase" tone="secondary">Purchase</Action>
-        <Action to="/new/expense" tone="secondary">Expense</Action>
-        <Action to="/khata" tone="secondary">Khata</Action>
-      </div>
-      {data.data && <>
-        <Link href="/inventory?low_stock=true" className="entry-row" aria-label="View low-stock inventory">
-          <span><strong>Low-stock products</strong></span><strong className="text-warning" data-testid="dashboard-low-stock">{data.data.low_stock_count}</strong>
-        </Link>
-        <SalesSeries sales={data.data.daily_series} />
-        <Link href="/khata" className="outstanding-link"><span>Outstanding dues</span>
-          <strong data-testid="dashboard-dues">{money(data.data.outstanding_dues)}</strong></Link>
-        <section className="stack dashboard-recent">
-          <div className="section-heading"><h2>Recent transactions</h2><Link className="inline-link" href="/history">View all →</Link></div>
-          {!data.data.recent_transactions.length && <Empty>No transactions to display.</Empty>}
-          {data.data.recent_transactions.map((row) => <TransactionRow key={row.id} record={row} />)}
-        </section>
-        <Details data={data.data} />
-      </>}
     </div>
-    <aside className="voice-panel" aria-label="Shop assistant">
-      <h2>Speak. Review. Save.</h2>
-      <p className="text-secondary">Describe a transaction, then review it before saving.</p>
-      <Button className="voice-circle" onClick={openVoice} aria-label="Open voice assistant"><Mic aria-hidden /></Button>
-      <Action to="/new/sale">Enter manually</Action>
+    {data.data && <dl aria-label="Shop metrics" className="dashboard-metrics">
+      <Metric label="Today’s sales" value={data.data.sales_revenue} tone="sales" test="dashboard-sales"
+        receipt={salesReceipts} detail={`${money(data.data.credit_sales)} sold on credit`} />
+      <Metric label="Expenses" value={data.data.expenses} test="dashboard-expenses" />
+      <Metric label="Estimated profit" value={data.data.estimated_profit} tone="profit" test="dashboard-estimated" detail="After COGS and expenses" />
+    </dl>}
+    <div className="quick-actions">
+      <Action to="/new/sale" tone="secondary"><ShoppingCart aria-hidden />Sale</Action>
+      <Action to="/new/purchase" tone="secondary"><PackagePlus aria-hidden />Purchase</Action>
+      <Action to="/new/expense" tone="secondary"><Receipt aria-hidden />Expense</Action>
+      <Action to="/khata" tone="secondary"><BookOpen aria-hidden />Khata</Action>
+    </div>
+    {data.data && <SalesSeries sales={data.data.daily_series} />}
+    <aside className="dashboard-rail" aria-label="Shop assistant and alerts">
+      <div className="voice-panel">
+        <div className="section-heading"><Mic aria-hidden size={19} /><h2>Voice assistant</h2></div>
+        <p>Record a transaction or ask about stock and customer balances.</p>
+        <Button onClick={openVoice} aria-label="Open voice assistant"><Mic aria-hidden /> Open voice assistant</Button>
+        <Action tone="secondary" to="/new/sale">Enter manually</Action>
+      </div>
+      {data.data &&
+        <div className="dashboard-signals">
+          <Link href="/khata" className="entry-row outstanding-link">
+            <BookOpen aria-hidden size={18} /><span>Outstanding dues</span>
+            <strong data-testid="dashboard-dues">{money(data.data.outstanding_dues)}</strong>
+          </Link>
+          <Link href="/inventory?low_stock=true" className="entry-row stock-link" aria-label="View low-stock inventory">
+            <Package aria-hidden size={18} /><span>Low-stock products</span>
+            <strong data-testid="dashboard-low-stock">{data.data.low_stock_count}</strong>
+          </Link>
+        </div>}
     </aside>
+    {data.data && <>
+      <section className="stack dashboard-recent">
+        <div className="section-heading"><h2>Recent transactions</h2><Link className="inline-link" href="/history">View all <ArrowRight aria-hidden size={16} /></Link></div>
+        {!data.data.recent_transactions.length && <Empty>No transactions to display.</Empty>}
+        {data.data.recent_transactions.map((row) => <TransactionRow key={row.id} record={row} />)}
+      </section>
+      <Details data={data.data} />
+    </>}
   </div>;
 }

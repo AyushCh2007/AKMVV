@@ -1,6 +1,40 @@
 # AKMVV
 
-Ayush's Kirana Management Via Voice is a local, single-shop kirana demo. Record sales, purchases, expenses, standalone credit and repayments using manual forms or optional local speech recognition. The app shows an editable draft before any transaction posts. The dashboard, inventory, transaction history and Khata share one PostgreSQL database with fictional seed data.
+**Ayush's Kirana Management Via Voice**
+
+A voice-first, multilingual business management application designed for small Indian kirana merchants.
+
+AKMVV helps merchants manage everyday business operations without relying entirely on traditional keyboard-based accounting software. Merchants can speak naturally in English, Hindi or Hinglish, review the interpreted transaction and explicitly confirm it before any financial records are changed.
+
+## Key features
+
+- Voice-assisted and manual transaction recording
+- Sales, purchases and expense management
+- Digital Khata with customer credit and repayments
+- Inventory management and configurable low-stock alerts
+- Contextual voice repayment follow-ups
+- Read-only voice queries for stock and customer balances
+- Editable transcripts and selectable clarification suggestions
+- Optional multilingual spoken feedback
+- Dashboard with sales, expenses and estimated profit
+- Filtered transaction history and CSV export
+- Installable Android and desktop PWA
+- Offline protection, draft recovery and safe application updates
+- Responsive Midnight Neo-Kirana visual design
+
+## Technology stack
+
+| Layer | Technology |
+|---|---|
+| Frontend | React, TypeScript, Vite, Tailwind CSS |
+| Backend | FastAPI, Python, SQLAlchemy |
+| Database | PostgreSQL 16, Alembic |
+| Speech recognition | Local faster-whisper-medium through Speaches |
+| Deployment | Docker Compose, Nginx |
+| Application | Progressive Web App |
+
+The application runs locally with fictional demonstration data. No external API keys or paid AI services are required. Speech recognition is optional.
+
 
 ## Run the demo
 
@@ -61,7 +95,7 @@ After testing, remove only **AKMVV Android Test CA** and the transferred `.cer` 
 
 ## Verification
 
-The Phase 7 integrated baseline passed 79 backend tests and 46 browser tests, plus TypeScript, lint, build, Alembic and rich seed reconciliation. File-backed speech tests use synthetic recordings. Android microphone and recognition results vary by device and conditions.
+The v1.0.0 release candidate passed 79 backend tests and 47 browser tests with zero failures or skips. TypeScript, ESLint, production build, service worker syntax, Docker Compose, Nginx and Alembic checks passed. Physical Android testing verified microphone input, transaction review, contextual repayment, inventory and ledger reconciliation, CSV export, offline protection and draft recovery. Synthetic speech fixtures required explicit transcript corrections. Recognition accuracy varies by device, speaker and environment.
 
 For backend integration tests, start a fresh isolated Compose project with `POSTGRES_DB=akmvv_phase2_verify` and `AKMVV_SEED_MODE=minimal`, then run:
 
@@ -86,4 +120,4 @@ AKMVV is a local, single-shop demo with no authentication. Anyone who can reach 
 
 The backend base image includes a version of pip with open installation advisories. Standard startup uses the built image and the API has no package installation path. Build with a trusted package registry. The dependency scans cover known advisories for the package inventories checked.
 
-[Architecture](docs/ARCHITECTURE.md) · [Database](docs/DATABASE.md) · [API](docs/API.md) · [Design](docs/DESIGN.md) · [Product requirements](docs/PRD.md) · [Roadmap](docs/ROADMAP.md)
+[Architecture](docs/ARCHITECTURE.md) | [Database](docs/DATABASE.md)

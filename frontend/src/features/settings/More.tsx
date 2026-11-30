@@ -51,8 +51,8 @@ export function Settings() {
     </Card>
     {online && <Card className="stack"><h2>Manual entry</h2><p>Record a sale, purchase, expense, credit or repayment by typing the details.</p>
       <div><Action to="/new/sale" tone="secondary">Enter manually</Action></div></Card>}
-    <Card className="stack"><div className="flex items-center justify-between gap-2"><h2>Demo data reset</h2>
-      <Badge tone="muted">Deferred</Badge></div><p className="text-secondary">Reset is unavailable in this phase.</p></Card>
+    <Card className="stack"><div className="flex items-center justify-between gap-2"><h2>Demo data</h2>
+      <Badge tone="muted">Reset unavailable</Badge></div><p className="text-secondary">AKMVV uses fictional shop records for demonstration.</p></Card>
   </div></>;
 }
 
@@ -66,6 +66,8 @@ export function ShopProfile({ refreshShop }: { refreshShop: () => void }) {
 
 function ProfileForm({ shop, refreshShop }: { shop: Shop; refreshShop: () => void }) {
   const [name, setName] = useState(shop.name);
+  const [nameEdited, setNameEdited] = useState(false);
+  const defaultDemoName = !nameEdited && /^ayush kirana\s*\(fictional demo\)$/i.test(name);
   const [phone, setPhone] = useState(shop.phone ?? "");
   const [address, setAddress] = useState(shop.address ?? "");
   const [busy, setBusy] = useState(false);
@@ -92,7 +94,11 @@ function ProfileForm({ shop, refreshShop }: { shop: Shop; refreshShop: () => voi
     <ErrorNotice error={error} />
     {saved && <Notice success>Shop profile saved.</Notice>}
     <fieldset className="form-grid" disabled={busy}>
-      <Field label="Shop name"><input required maxLength={120} value={name} onChange={(e) => { setName(e.target.value); setSaved(false); }} /></Field>
+      <Field label="Shop name" hint={defaultDemoName ? "The stored demo name stays in place until you edit this field." : undefined}>
+        <input required maxLength={120} value={defaultDemoName ? "Demo shop" : name} onChange={(e) => {
+          setNameEdited(true); setName(e.target.value); setSaved(false);
+        }} />
+      </Field>
       <Field label="Phone (optional)"><input type="tel" maxLength={40} value={phone} onChange={(e) => { setPhone(e.target.value); setSaved(false); }} /></Field>
       <Field label="Address (optional)"><textarea maxLength={500} value={address} onChange={(e) => { setAddress(e.target.value); setSaved(false); }} /></Field>
       <Field label="Business timezone"><input readOnly value={shop.timezone} /></Field>

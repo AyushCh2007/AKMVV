@@ -1,4 +1,4 @@
-import { Ellipsis, History, House, Mic, Package, ReceiptText } from "lucide-react";
+import { AudioLines, Ellipsis, History, House, Mic, Package, ReceiptText } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Button, Notice } from "../components/ui";
 import { VoiceAssistant } from "../features/voice/VoiceAssistant";
@@ -24,9 +24,15 @@ function Navigation({ path }: { path: string }) {
   </nav>;
 }
 
+function Brand() {
+  return <Link className="brand" href="/">
+    <span className="brand-mark"><AudioLines aria-hidden /></span><strong>AKMVV</strong>
+  </Link>;
+}
+
 export function Shell({ address, children }: {
   address: string;
-  children: (shop: Shop | undefined, voice: (context?: RepaymentContext) => void, refreshShop: () => void) => ReactNode;
+  children: (voice: (context?: RepaymentContext) => void, refreshShop: () => void) => ReactNode;
 }) {
   const [path] = address.split("?");
   const shop = useResource<Shop>("/shop");
@@ -51,17 +57,17 @@ export function Shell({ address, children }: {
   return <div className="app">
     <a className="skip-link button button-primary" href="#main">Skip to content</a>
     <aside className="sidebar" inert={activating}>
-      <Link className="sidebar-brand" href="/"><strong>AKMVV</strong><span>{shop.data?.name}</span></Link>
+      <Brand />
       <Navigation path={path} />
       {mic}
     </aside>
     <div className="min-w-0">
-      <span className="mobile-brand">AKMVV{shop.data ? ` / ${shop.data.name}` : ""}</span>
+      <div className="mobile-brand"><Brand /></div>
       <main id="main" tabIndex={-1} ref={main} className="content">
         <UpdateNotice settings={path === "/settings"} />
-        {!online && <div className="mb-3"><Notice>{offlineMessage}</Notice></div>}
+        {!online && <div className="offline-banner mb-3"><Notice>{offlineMessage}</Notice></div>}
         <div className={businessBlocked ? "offline-view" : undefined} inert={businessBlocked || activating}>
-          {children(shop.data, showVoice, shop.retry)}
+          {children(showVoice, shop.retry)}
         </div>
       </main>
     </div>

@@ -1,4 +1,4 @@
-import { ChevronRight, Package, Plus } from "lucide-react";
+import { ChevronRight, ListFilter, Package, Plus } from "lucide-react";
 import { type FormEvent, useRef, useState } from "react";
 import { Link, navigate } from "../../app/navigation";
 import { ReviewAction } from "../../components/ReviewAction";
@@ -21,31 +21,37 @@ export function Inventory({ initialLowStock = false }: { initialLowStock?: boole
   return <>
     <Header title="Inventory" actions={<Action to="/inventory/new"><Plus aria-hidden /> Add product</Action>} />
     <div className="stack">
-      <div className="filter-grid">
-        <Field label="Search products"><input type="search" maxLength={120} placeholder="Find a product" value={search}
-          onChange={(event) => { setSearch(event.target.value); setOffset(0); }} /></Field>
-        <Field label="Product category"><select value={category} onChange={(event) => {
-          setCategory(event.target.value); setOffset(0);
-        }}>
-          <option value="">All categories</option>
-          {categories.map((value) => <option key={value}>{value}</option>)}
-        </select></Field>
-      </div>
-      <ErrorNotice error={catalog.error} retry={catalog.retry} />
-      <div><Button tone={lowStock ? "primary" : "secondary"} aria-pressed={lowStock}
-        onClick={() => { setLowStock(!lowStock); setOffset(0); }}>Low stock only</Button></div>
+      <Card className="stack filter-panel">
+        <div className="filter-grid">
+          <Field label="Search products"><input type="search" maxLength={120} placeholder="Find a product" value={search}
+            onChange={(event) => { setSearch(event.target.value); setOffset(0); }} /></Field>
+          <Field label="Product category"><select value={category} onChange={(event) => {
+            setCategory(event.target.value); setOffset(0);
+          }}>
+            <option value="">All categories</option>
+            {categories.map((value) => <option key={value}>{value}</option>)}
+          </select></Field>
+        </div>
+        <ErrorNotice error={catalog.error} retry={catalog.retry} />
+        <div><Button tone={lowStock ? "primary" : "secondary"} aria-pressed={lowStock}
+          onClick={() => { setLowStock(!lowStock); setOffset(0); }}><ListFilter aria-hidden />Low stock only</Button></div>
+      </Card>
       {data.loading && <Loading />}
       <ErrorNotice error={data.error} retry={data.retry} />
       {data.data && <>
-        <p className="text-sm text-secondary">{data.data.total} {data.data.total === 1 ? "product" : "products"}</p>
+        <p className="record-count">{data.data.total} {data.data.total === 1 ? "product" : "products"}</p>
         {!data.data.items.length && <Empty>{search || category || lowStock ? "No products match your filters." : "No products yet."}</Empty>}
-        {data.data.items.map((item) => <Link key={item.id} className="entry-row" href={`/inventory/${item.id}`}>
-          <div className="flex min-w-0 items-center gap-3"><span className="icon-tile"><Package aria-hidden /></span>
-            <div className="min-w-0"><strong dir="auto">{item.name}</strong><small>{item.category} · {stockQuantity(item.stock_qty, item.unit)} in stock</small>
+        {data.data.items.length > 0 && <div className="record-list catalog-records">
+          <div className="catalog-columns" aria-hidden><span>Product / category</span><span>Available stock</span><span>Selling price</span></div>
+          {data.data.items.map((item) => <Link key={item.id} className="entry-row inventory-row" href={`/inventory/${item.id}`}>
+            <div className="catalog-primary"><span className="icon-tile"><Package aria-hidden /></span>
+              <div className="min-w-0"><strong dir="auto">{item.name}</strong><small>{item.category}</small></div>
+            </div>
+            <div className="catalog-detail"><small>{stockQuantity(item.stock_qty, item.unit)} in stock</small>
               {item.low_stock && <Badge tone="warning">Low stock</Badge>}</div>
-          </div>
-          <span className="entry-value">{money(item.selling_price)}<small className="block">per {unitLabel(item.unit)}</small></span>
-        </Link>)}
+            <span className="entry-value">{money(item.selling_price)}<small className="block">per {unitLabel(item.unit)}</small></span>
+          </Link>)}
+        </div>}
         <Pager {...data.data} onPage={setOffset} />
       </>}
     </div>
@@ -155,22 +161,31 @@ function ProductForm({ product }: { product?: Product }) {
     <Card><form className="stack" onSubmit={(event) => void save(event)}>
       <ErrorNotice error={error ?? (!product && opening.error)} />
       {pending && !saving && <Notice>The save outcome is unknown. Retry to recover the original product.</Notice>}
-      <fieldset disabled={saving || Boolean(pending)} className="form-grid two">
-        <Field label="Product name"><input required value={form.name} maxLength={120} onChange={(e) => set("name", e.target.value)} /></Field>
-        <Field label="Category"><input required value={form.category} maxLength={120} onChange={(e) => set("category", e.target.value)} /></Field>
-        <Field label="Unit"><select value={form.unit} onChange={(e) => set("unit", e.target.value as Unit)}>{units.map((unit) => <option key={unit}>{unit}</option>)}</select></Field>
-        {product ? <Field label="Current stock" hint="Use Adjust stock on the product page."><input readOnly value={stockQuantity(product.stock_qty, product.unit)} /></Field>
-          : <Field label="Opening stock"><input required inputMode="decimal" pattern="[0-9]+(\.[0-9]{1,3})?" value={form.initial_stock} onChange={(e) => set("initial_stock", e.target.value)} /></Field>}
-        <Field label="Cost price (₹)"><input inputMode="decimal" pattern="[0-9]+(\.[0-9]{1,2})?" value={form.cost_price ?? ""} onChange={(e) => set("cost_price", e.target.value)} /></Field>
-        <Field label="Selling price (₹)"><input required inputMode="decimal" pattern="[0-9]+(\.[0-9]{1,2})?" value={form.selling_price} onChange={(e) => set("selling_price", e.target.value)} /></Field>
-        <Field label={`Low-stock threshold (${form.unit})`}
-          hint={unitChanged ? "Save the new unit before setting a threshold." : "Leave blank to disable the alert."}>
-          <input disabled={unitChanged} inputMode="decimal" pattern="[0-9]+(\.[0-9]{1,3})?"
-            value={unitChanged ? "" : form.low_stock_threshold ?? ""} onChange={(e) => set("low_stock_threshold", e.target.value || null)} />
-        </Field>
-        {product && <Field label="Listing status"><select value={form.active ? "active" : "archived"} onChange={(e) => set("active", e.target.value === "active")}>
-          <option value="active">Active</option><option value="archived">Archived</option>
-        </select></Field>}
+      <fieldset disabled={saving || Boolean(pending)} className="stack product-fields">
+        <h2>Product details</h2>
+        <div className="form-grid two">
+          <Field label="Product name"><input required value={form.name} maxLength={120} onChange={(e) => set("name", e.target.value)} /></Field>
+          <Field label="Category"><input required value={form.category} maxLength={120} onChange={(e) => set("category", e.target.value)} /></Field>
+          <Field label="Unit"><select value={form.unit} onChange={(e) => set("unit", e.target.value as Unit)}>{units.map((unit) => <option key={unit}>{unit}</option>)}</select></Field>
+        </div>
+        <h2>Pricing</h2>
+        <div className="form-grid two">
+          <Field label="Cost price (₹)"><input inputMode="decimal" pattern="[0-9]+(\.[0-9]{1,2})?" value={form.cost_price ?? ""} onChange={(e) => set("cost_price", e.target.value)} /></Field>
+          <Field label="Selling price (₹)"><input required inputMode="decimal" pattern="[0-9]+(\.[0-9]{1,2})?" value={form.selling_price} onChange={(e) => set("selling_price", e.target.value)} /></Field>
+        </div>
+        <h2>Stock and alerts</h2>
+        <div className="form-grid two">
+          {product ? <Field label="Current stock" hint="Use Adjust stock on the product page."><input readOnly value={stockQuantity(product.stock_qty, product.unit)} /></Field>
+            : <Field label="Opening stock"><input required inputMode="decimal" pattern="[0-9]+(\.[0-9]{1,3})?" value={form.initial_stock} onChange={(e) => set("initial_stock", e.target.value)} /></Field>}
+          <Field label={`Low-stock threshold (${form.unit})`}
+            hint={unitChanged ? "Save the new unit before setting a threshold." : "Leave blank to disable the alert."}>
+            <input disabled={unitChanged} inputMode="decimal" pattern="[0-9]+(\.[0-9]{1,3})?"
+              value={unitChanged ? "" : form.low_stock_threshold ?? ""} onChange={(e) => set("low_stock_threshold", e.target.value || null)} />
+          </Field>
+          {product && <Field label="Listing status"><select value={form.active ? "active" : "archived"} onChange={(e) => set("active", e.target.value === "active")}>
+            <option value="active">Active</option><option value="archived">Archived</option>
+          </select></Field>}
+        </div>
       </fieldset>
       <div className="actions"><Action to={back} tone="secondary">Cancel</Action>
         <Button type="submit" disabled={saving}>{saving ? "Saving…" : pending ? "Retry same request" : "Save product"}<ChevronRight aria-hidden /></Button>
