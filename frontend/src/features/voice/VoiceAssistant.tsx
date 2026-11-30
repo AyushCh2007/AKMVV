@@ -2,16 +2,18 @@ import { Mic, Square } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { navigate } from "../../app/navigation";
 import { Button, Dialog, ErrorNotice, Field, Notice } from "../../components/ui";
+import { UpdateNotice } from "../pwa/UpdateNotice";
 import { api, ApiError, message, useResource } from "../../lib/api";
-import { type Draft, type Product, kinds, payments } from "../../lib/contracts";
-import { money } from "../../lib/format";
+import { type CorrectionResult, type Draft, type Product, type RepaymentContext, type VoiceQueryResult, kinds, payments } from "../../lib/contracts";
+import { money, quantity } from "../../lib/format";
 import { restore, store } from "../../lib/replay";
 import { microphoneProblem, poorAudio, recordAudio, say, stopFeedback, uploadRecording, type VoiceConfig, type VoiceLanguage } from "./audio";
 import { activeVoiceDraft, saveVoicePreferences, voicePreferences, voiceReview } from "./preferences";
 import { unusableTranscript, usableTranscript } from "./quality";
+import { Clarification } from "./Clarification";
+import { errorFeedback, feedbackMode, feedbackText, fieldFeedback, queryFeedback, speakFeedback } from "./feedback";
 
 type RecordingState = "idle" | "permission" | "listening" | "finishing" | "uploading" | "processing" | "transcript" | "poor" | "failure";
-type CorrectionResult = { draft: Draft; applied: boolean; message: string };
 
 const fields: Record<string, string> = {
   customer_id: "customer name", payment_method: "payment method", amount: "amount",
@@ -36,11 +38,14 @@ function availableFields(draft: Draft) {
   return [...new Set([...missing.filter((field) => result.includes(field)), ...result])];
 }
 
-export function VoiceAssistant({ onClose }: { onClose: () => void }) {
+export function VoiceAssistant({ context, onClose }: { context?: RepaymentContext; onClose: () => void }) {
   const config = useResource<VoiceConfig>("/voice/config");
   const [initialId, setInitialId] = useState(() => restore<string>(activeVoiceDraft));
   const previous = useResource<Draft>(initialId ? `/drafts/${initialId}` : "");
   const [localDraft, setLocalDraft] = useState<Draft>();
+  const [repaymentContext, setRepaymentContext] = useState(context);
+  const [query, setQuery] = useState<{ transcript: string; result: VoiceQueryResult }>();
+  const [questionOnly, setQuestionOnly] = useState(false);
   const draft = localDraft ?? previous.data;
   const pending = draft?.status === "pending" ? draft : undefined;
   const [prefs, setPrefs] = useState(voicePreferences);
@@ -60,6 +65,8 @@ export function VoiceAssistant({ onClose }: { onClose: () => void }) {
   const current = useRef<AbortController | null>(null);
   const recorder = useRef<Awaited<ReturnType<typeof recordAudio>>>(undefined);
   const mutating = useRef(false);
+  const status = useRef<HTMLDivElement>(null);
+  const queryHeading = useRef<HTMLHeadingElement>(null);
   const busyRecording = ["permission", "listening", "finishing", "uploading", "processing"].includes(stage);
   const options = pending ? availableFields(pending) : [];
   const correctionField = options.includes(field) ? field : options[0] ?? "";
@@ -69,12 +76,15 @@ export function VoiceAssistant({ onClose }: { onClose: () => void }) {
   const correctionLabel = product.data ? fieldName(correctionField).replace(/item \d+$/, product.data.name) : fieldName(correctionField);
   const maxAttempts = config.data?.max_correction_attempts ?? 2;
   const cannotCorrect = (pending?.correction_counts[correctionField] ?? 0) >= maxAttempts;
+  const correctionSuggestions = pending?.voice_context?.issues.some((issue) =>
+    issue.field === correctionField && issue.candidates.length > 0);
   const micProblem = microphoneProblem();
   const transcriptReady = usableTranscript(transcript);
   const canRecord = config.data?.available && !micProblem && !busy && !previous.loading && !previous.error
-    && poorAttempts <= config.data.max_audio_retries && !cannotCorrect && (!draft || pending);
+    && poorAttempts <= config.data.max_audio_retries && !cannotCorrect && !query && (!draft || pending);
 
   useEffect(() => () => { current.current?.abort(); stopFeedback(); }, []);
+  useEffect(() => { if (query) queryHeading.current?.focus(); }, [query]);
 
   function stopRecording() {
     const active = recorder.current;
@@ -149,32 +159,61 @@ export function VoiceAssistant({ onClose }: { onClose: () => void }) {
   async function action(work: () => Promise<void>) {
     if (mutating.current || current.current) return;
     mutating.current = true;
+    stopFeedback();
     setBusy(true);
     setError(undefined);
     setFeedback("");
     try { await work(); }
-    catch (cause) { setError(cause); setStage("failure"); }
+    catch (cause) {
+      setError(cause);
+      setStage("failure");
+      if (cause instanceof ApiError && cause.code === "voice_question_requires_query") setQuestionOnly(true);
+      const response = errorFeedback(cause);
+      if (response) speakFeedback(response, feedbackMode(prefs.language, transcript), prefs.feedback);
+    }
     finally { mutating.current = false; setBusy(false); }
   }
 
   function parseTranscript() {
-    if (!transcriptReady || draft) return;
+    if (!transcriptReady || draft || query || questionOnly) return;
     void action(async () => {
-      const result = await api<Draft>("/voice/parse", { method: "POST", body: { transcript } });
+      const result = await api<Draft>("/voice/parse", {
+        method: "POST", body: { transcript, source_draft_id: repaymentContext?.source_draft_id },
+      });
       store(activeVoiceDraft, result.draft_id);
+      const mode = feedbackMode(prefs.language, transcript);
+      store(`${activeVoiceDraft}:feedback:${result.draft_id}`, mode);
       setLocalDraft(result);
+      setRepaymentContext(undefined);
       setStage("idle");
       if (result.can_confirm) {
         const text = "Review your transaction before confirming.";
         setFeedback(text);
         say(text, "पुष्टि करने से पहले लेन-देन की जाँच करें।", prefs.language, prefs.feedback);
       } else {
-        const next = result.voice_context?.issues[0]?.field ?? result.missing_fields[0];
-        const text = next && availableFields(result).includes(next)
-          ? `Please tell me the correct ${fieldName(next)}.` : "Some details need your review.";
-        setFeedback("Some details need your review.");
-        say(text, "कुछ जानकारी की जाँच करें।", prefs.language, prefs.feedback);
+        const issue = result.voice_context?.issues[0];
+        const next = issue?.field ?? result.missing_fields[0];
+        if (next) {
+          const text = fieldFeedback(next, Boolean(issue?.candidates.length || next === "amount" && issue));
+          setFeedback(feedbackText(text, mode));
+          speakFeedback(text, mode, prefs.feedback);
+        }
       }
+    });
+  }
+
+  function askQuestion(candidateId?: string) {
+    const question = query?.transcript ?? transcript;
+    if (draft || repaymentContext || !usableTranscript(question)) return;
+    void action(async () => {
+      setQuestionOnly(true);
+      const result = await api<VoiceQueryResult>("/voice/query", {
+        method: "POST", body: { transcript: question, candidate_id: candidateId },
+      });
+      setQuery({ transcript: question, result });
+      setStage("idle");
+      if (result.status === "answered") speakFeedback(queryFeedback(result), feedbackMode(prefs.language, question), prefs.feedback);
+      else speakFeedback(fieldFeedback(result.issue.field, true), feedbackMode(prefs.language, question), prefs.feedback);
     });
   }
 
@@ -193,13 +232,44 @@ export function VoiceAssistant({ onClose }: { onClose: () => void }) {
     });
   }
 
+  function selectCandidate(selectionField: string, candidateId: string) {
+    if (!pending) return;
+    void action(async () => {
+      const result = await api<CorrectionResult>(`/drafts/${pending.draft_id}/correct`, {
+        method: "POST", body: { field: selectionField, candidate_id: candidateId, version: pending.version },
+      });
+      setLocalDraft(result.draft);
+      setAnswer("");
+      setStage("idle");
+      setFeedback(result.message);
+      status.current?.focus();
+    });
+  }
+
   function goToEditor(editing: boolean) {
     const selected = pending ?? (draft?.status === "committed" ? draft : undefined);
     if (selected) {
       store(activeVoiceDraft, selected.draft_id);
       navigate(voiceReview(selected.draft_id, selected.payload.type, editing));
-    } else navigate("/new/sale");
+    } else navigate(repaymentContext ? "/new/repayment" : "/new/sale");
     onClose();
+  }
+
+  function resetTranscript() {
+    stopFeedback();
+    setQuestionOnly(false);
+    setTranscript("");
+    setRecorded("");
+    setError(undefined);
+    setFeedback("");
+    setShowTranscript(false);
+    setPoorAttempts(0);
+    setStage("idle");
+  }
+
+  function clearContext() {
+    setRepaymentContext(undefined);
+    resetTranscript();
   }
 
   function discard() {
@@ -209,6 +279,7 @@ export function VoiceAssistant({ onClose }: { onClose: () => void }) {
       store(activeVoiceDraft, null);
       setInitialId(null);
       setLocalDraft(undefined);
+      setRepaymentContext(undefined);
       setRecorded("");
       setTranscript("");
       setShowTranscript(false);
@@ -232,13 +303,20 @@ export function VoiceAssistant({ onClose }: { onClose: () => void }) {
         <div className="mt-2"><Button tone="secondary" onClick={config.retry}>Check voice again</Button></div>
       </Notice>}
       {micProblem && <Notice>{micProblem}</Notice>}
+      {repaymentContext && <Notice>
+        <p>Repayment follow-up for <strong dir="auto">{repaymentContext.customer_name}</strong>.</p>
+        {draft && <p>Finish the open voice draft first.</p>}
+        <div className="mt-2"><Button tone="secondary" disabled={busy || busyRecording} onClick={clearContext}>
+          Clear follow-up context
+        </Button></div>
+      </Notice>}
       {terminal && <Notice>This voice draft is no longer available.
         <div className="mt-2"><Button tone="secondary" onClick={() => {
           store(activeVoiceDraft, null); setInitialId(null); setLocalDraft(undefined);
         }}>Start a new command</Button></div>
       </Notice>}
       {draft?.status === "committed" && <Notice>A save was recorded for this draft. Open its review to recover the receipt.</Notice>}
-      {!busyRecording && config.data?.available && <Field label="Recognition language">
+      {!query && !busyRecording && config.data?.available && <Field label="Recognition language">
         <select value={prefs.language} disabled={busy} onChange={(event) => {
           const next = { ...prefs, language: event.target.value as VoiceLanguage };
           setPrefs(next); saveVoicePreferences(next);
@@ -246,12 +324,12 @@ export function VoiceAssistant({ onClose }: { onClose: () => void }) {
           <option value="auto">Automatic / Hinglish</option><option value="en">English</option><option value="hi">Hindi</option>
         </select>
       </Field>}
-      <div aria-live="polite">
-        {stage === "permission" && <p>Waiting for microphone permission…</p>}
-        {stage === "listening" && <p>Listening…</p>}
-        {stage === "finishing" && <p>Preparing recording…</p>}
-        {stage === "uploading" && <p>Uploading recording…</p>}
-        {stage === "processing" && <p>Transcribing…</p>}
+      <div aria-live="polite" ref={status} tabIndex={-1}>
+        {stage === "permission" && <p className="voice-working">Waiting for microphone permission…</p>}
+        {stage === "listening" && <p className="voice-recording">Listening…</p>}
+        {stage === "finishing" && <p className="voice-working">Preparing recording…</p>}
+        {stage === "uploading" && <p className="voice-working">Uploading recording…</p>}
+        {stage === "processing" && <p className="voice-working">Transcribing…</p>}
         {feedback && <p>{feedback}</p>}
       </div>
       {stage === "listening" && <div className="stack">
@@ -267,7 +345,7 @@ export function VoiceAssistant({ onClose }: { onClose: () => void }) {
       {poorAttempts > 0 && config.data && <Notice>{retriesLeft > 0
         ? `${retriesLeft} recording ${retriesLeft === 1 ? "retry" : "retries"} remaining.`
         : "Recording retries are exhausted. Continue with manual entry."}</Notice>}
-      {!draft && showTranscript && <div className="stack">
+      {!draft && !query && showTranscript && <div className="stack">
         {recorded && <p>Whisper heard <strong dir="auto">{recorded}</strong></p>}
         <Field label="Review transcript"><textarea rows={3} maxLength={2000} disabled={busy || busyRecording}
           aria-invalid={Boolean(transcript.trim()) && !transcriptReady}
@@ -275,15 +353,34 @@ export function VoiceAssistant({ onClose }: { onClose: () => void }) {
           value={transcript} onChange={(event) => setTranscript(event.target.value)} /></Field>
         {transcript.trim() && !transcriptReady &&
           <p id="voice-transcript-quality">Replace the transcript with readable English or Hindi before continuing.</p>}
-        <Button disabled={busy || busyRecording || !transcriptReady} onClick={parseTranscript}>Create draft</Button>
+        <div className="actions">
+          {!questionOnly && <Button disabled={busy || busyRecording || !transcriptReady} onClick={parseTranscript}>Create draft</Button>}
+          {!repaymentContext && <Button tone="secondary" disabled={busy || busyRecording || !transcriptReady}
+            onClick={() => askQuestion()}>Ask a question</Button>}
+        </div>
       </div>}
+      {query && <section className="card stack motion-appear" aria-label="Voice query result">
+        <h3 ref={queryHeading} tabIndex={-1}>{query.result.kind === "stock" ? "Current stock" : "Outstanding balance"}</h3>
+        {query.result.status === "clarification"
+          ? <Clarification issue={query.result.issue} disabled={busy} onSelect={(_, id) => askQuestion(id)} />
+          : <>
+            <p><strong dir="auto">{query.result.entity.name}</strong></p>
+            <p className="metric-value">{query.result.kind === "stock"
+              ? `${quantity(query.result.quantity)} ${query.result.unit}` : money(query.result.balance)}</p>
+            <p role="status">{feedbackText(queryFeedback(query.result), feedbackMode(prefs.language, query.transcript))}</p>
+          </>}
+        <div><Button tone="secondary" disabled={busy} onClick={() => {
+          setQuery(undefined);
+          resetTranscript();
+          setQuestionOnly(true);
+        }}>Ask another question</Button></div>
+      </section>}
       {pending && <div className="stack">
         {recorded && <p>Whisper heard <strong dir="auto">{recorded}</strong></p>}
         <p><strong>{kinds[pending.payload.type]}</strong>{pending.payload.payment_method && ` · ${payments[pending.payload.payment_method]}`}
           {pending.calculated_total && ` · ${money(pending.calculated_total)}`}</p>
-        {pending.voice_context?.issues.map((issue) => <Notice key={issue.field}>
-          {issue.message} {issue.candidates.length > 0 && `Candidates ${issue.candidates.map((one) => one.name).join(", ")}.`}
-        </Notice>)}
+        {pending.voice_context?.issues.map((issue) => <Clarification key={issue.field} issue={issue}
+          onSelect={selectCandidate} disabled={busy || busyRecording} />)}
         {pending.warnings.map((warning) => <Notice key={warning}>{warning}</Notice>)}
         {!pending.can_confirm && pending.missing_fields.length > 0 &&
           <p>Still needed · {pending.missing_fields.map(fieldName).join(", ")}</p>}
@@ -294,7 +391,8 @@ export function VoiceAssistant({ onClose }: { onClose: () => void }) {
             {options.map((one) => <option key={one} value={one}>{fieldName(one)}</option>)}
           </select>
         </Field>}
-        {cannotCorrect && <Notice>Two spoken attempts have failed for this field. Edit it manually.</Notice>}
+        {cannotCorrect && <Notice>Two spoken attempts have failed for this field. {correctionSuggestions
+          ? "Choose a suggestion or edit it manually." : "Edit it manually."}</Notice>}
         {!cannotCorrect && correctionField && (field || !pending.can_confirm) && !busyRecording &&
           <p>Please tell me the correct {correctionLabel}.</p>}
         {answer && <p>Correction heard <strong dir="auto">{answer}</strong></p>}
@@ -308,12 +406,19 @@ export function VoiceAssistant({ onClose }: { onClose: () => void }) {
         {busyRecording && <Button tone="secondary" onClick={cancelRecording}>Cancel recording</Button>}
         {pending && <Button tone="secondary" disabled={busy || busyRecording} onClick={() => goToEditor(false)}>Review transaction</Button>}
         {draft?.status === "committed" && <Button tone="secondary" onClick={() => goToEditor(false)}>Recover saved transaction</Button>}
-        {draft?.status !== "committed" && <Button tone="secondary" disabled={busy || previous.loading} onClick={() => goToEditor(Boolean(pending))}>
+        {!draft && !query && !showTranscript && !repaymentContext && !busyRecording &&
+          <Button tone="secondary" disabled={busy || previous.loading} onClick={() => {
+            setQuestionOnly(true);
+            setShowTranscript(true);
+          }}>Type a question</Button>}
+        {!query && !questionOnly && draft?.status !== "committed" &&
+          <Button tone="secondary" disabled={busy || previous.loading} onClick={() => goToEditor(Boolean(pending))}>
           {pending ? "Edit manually" : "Enter manually"}
         </Button>}
         {pending && <Button tone="plain" disabled={busy || busyRecording} onClick={discard}>Cancel draft</Button>}
         <Button tone="plain" disabled={busy} onClick={onClose}>Close</Button>
       </div>
+      <UpdateNotice />
     </div>
   </Dialog>;
 }

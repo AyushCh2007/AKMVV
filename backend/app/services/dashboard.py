@@ -8,7 +8,7 @@ from app.core.demo import DEMO_SHOP_ID
 from app.models import KhataEntry, StockMovement, Transaction
 from app.schemas.business import TransactionSummary
 from app.schemas.dashboard import DailySales, DashboardRead
-from app.services.catalog import ZERO_BALANCE
+from app.services.catalog import ZERO_BALANCE, low_stock_count
 from app.services.posting import business_day
 
 
@@ -68,7 +68,7 @@ def read_dashboard(session: Session, start: date | None, end: date | None) -> Da
     ).limit(5))
     return DashboardRead(
         **dict(totals), from_date=first, to_date=last, today=today,
-        outstanding_dues=dues, cogs=cogs, gross_profit=gross,
+        outstanding_dues=dues, low_stock_count=low_stock_count(session), cogs=cogs, gross_profit=gross,
         estimated_profit=None if gross is None else gross - totals["expenses"],
         daily_series=[DailySales(business_date=day, sales_revenue=daily.get(day, ZERO_BALANCE)) for day in days],
         recent_transactions=[TransactionSummary.model_validate(record) for record in recent],

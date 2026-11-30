@@ -197,14 +197,17 @@ export function uploadRecording(
 export function stopFeedback() { window.speechSynthesis?.cancel(); }
 
 export function say(english: string, hindi: string, language: VoiceLanguage, enabled: boolean) {
-  if (!enabled || !window.speechSynthesis || !window.SpeechSynthesisUtterance) return;
-  const voices = window.speechSynthesis.getVoices().filter((voice) => voice.localService);
-  const local = (prefix: string) => voices.find((voice) => voice.lang.toLowerCase().startsWith(prefix));
-  const voice = language === "hi" ? local("hi") ?? local("en") : local("en");
-  if (!voice) return;
-  const utterance = new SpeechSynthesisUtterance(voice.lang.toLowerCase().startsWith("hi") ? hindi : english);
-  utterance.voice = voice;
-  utterance.lang = voice.lang;
-  stopFeedback();
-  window.speechSynthesis.speak(utterance);
+  if (!enabled || !shopConnected() || !window.speechSynthesis || !window.SpeechSynthesisUtterance) return;
+  try {
+    const voices = window.speechSynthesis.getVoices().filter((voice) => voice.localService);
+    const local = (prefix: string) => voices.find((voice) => voice.lang.toLowerCase().startsWith(prefix));
+    const englishVoice = voices.find((voice) => voice.lang.toLowerCase() === "en-in") ?? local("en");
+    const voice = language === "hi" ? local("hi") ?? englishVoice : englishVoice;
+    if (!voice) return;
+    const utterance = new SpeechSynthesisUtterance(voice.lang.toLowerCase().startsWith("hi") ? hindi : english);
+    utterance.voice = voice;
+    utterance.lang = voice.lang;
+    stopFeedback();
+    window.speechSynthesis.speak(utterance);
+  } catch { /* Visible feedback remains available if the browser voice fails. */ }
 }

@@ -16,7 +16,11 @@ from app.services.posting import (
 
 
 def create_product(session: Session, data: ProductCreate, key: str) -> ProductRead:
-    digest = fingerprint("create_product", data.model_dump())
+    values = data.model_dump()
+    if data.low_stock_threshold is None:
+        # Preserve the request fingerprint of pre-threshold product receipts.
+        values.pop("low_stock_threshold")
+    digest = fingerprint("create_product", values)
     with session.begin():
         replay = start_idempotent_write(session, key, digest)
         if replay:
@@ -57,7 +61,10 @@ def edit_product(session: Session, product_id: UUID, data: ProductPatch) -> Prod
             ).limit(1))
             if historical or product.stock_qty:
                 raise BusinessError("unit_has_history", "The inventory unit is fixed after a stock movement.", field="unit")
-        patch_metadata(product, values, {"cost_price"})
+            if values.get("low_stock_threshold") is not None:
+                raise invalid("Save the new unit before setting its low-stock threshold.", "low_stock_threshold")
+            values["low_stock_threshold"] = None
+        patch_metadata(product, values, {"cost_price", "low_stock_threshold"})
         return ProductRead.model_validate(product)
 
 

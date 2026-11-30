@@ -15,8 +15,10 @@ export const payments: Record<Payment, string> = { cash: "Cash", upi: "UPI", cre
 
 export type Page<T> = { items: T[]; total: number; limit: number; offset: number };
 export type Shop = { id: string; name: string; phone: string | null; address: string | null; timezone: string };
+export type RepaymentContext = { source_draft_id: string; customer_name: string; expires_at: string };
 export type Product = {
   id: string; name: string; category: string; unit: Unit; stock_qty: string;
+  low_stock_threshold: string | null; low_stock: boolean;
   cost_price: string | null; selling_price: string; active: boolean;
 };
 export type Customer = { id: string; name: string; phone: string | null; address: string | null; active: boolean; balance: string };
@@ -54,6 +56,12 @@ export type Draft = {
   warnings: string[]; can_confirm: boolean; expires_at: string; correction_counts: Record<string, number>;
   voice_context?: VoiceContext | null;
 };
+export type CorrectionResult = { draft: Draft; applied: boolean; message: string };
+type QueryEntity = { id: string; name: string };
+export type VoiceQueryResult =
+  | { status: "answered"; kind: "stock"; entity: QueryEntity; quantity: string; unit: Unit }
+  | { status: "answered"; kind: "balance"; entity: QueryEntity; balance: string }
+  | { status: "clarification"; kind: "stock" | "balance"; issue: VoiceContext["issues"][number] };
 export type Posted = {
   transaction_id: string; status: "posted"; customer_id: string | null; balance: string | null;
   stock_updates: { product_id: string; quantity_before: string; quantity_after: string }[];
@@ -62,6 +70,7 @@ export type Dashboard = {
   from_date: string; to_date: string; today: string; sales_revenue: string; cash_sales: string;
   upi_sales: string; credit_sales: string; repayments: string; cash_received: string; upi_received: string;
   purchases: string; expenses: string; outstanding_dues: string; cogs: string | null;
+  low_stock_count: number;
   gross_profit: string | null; estimated_profit: string | null;
   daily_series: { business_date: string; sales_revenue: string }[]; recent_transactions: Transaction[];
 };

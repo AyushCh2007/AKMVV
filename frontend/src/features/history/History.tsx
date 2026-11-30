@@ -1,14 +1,74 @@
-import { ArrowDownLeft, ArrowUpRight, History as HistoryIcon, Plus } from "lucide-react";
-import { useState } from "react";
+import { ArrowDownLeft, ArrowUpRight, Download, History as HistoryIcon, Plus } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "../../app/navigation";
 import { ReviewAction } from "../../components/ReviewAction";
 import { Action, Badge, Button, Card, DataTable, Empty, ErrorNotice, Field, Header, Loading, Notice, Pager } from "../../components/ui";
-import { query, useResource } from "../../lib/api";
+import { ApiError, query, useResource } from "../../lib/api";
+import { shopConnected, useConnection } from "../../lib/connectivity";
 import { kinds, payments, type Dashboard, type Kind, type Page, type Transaction, type TransactionDetail } from "../../lib/contracts";
 import { day, money, quantity, today } from "../../lib/format";
 import { restore } from "../../lib/replay";
 
 const limit = 12;
+
+function CsvExport({ filters }: { filters: string }) {
+  const { online } = useConnection();
+  const request = useRef<AbortController | null>(null);
+  const [downloading, setDownloading] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+
+  useEffect(() => () => request.current?.abort(), [online]);
+
+  async function download() {
+    if (request.current || !shopConnected()) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setDownloading(true);
+    setError(null);
+    try {
+      const response = await fetch("/api/v1/reports/transactions.csv" + filters, {
+        cache: "no-store", credentials: "same-origin",
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]),
+      });
+      if (!response.ok) {
+        const failure = await response.json().catch(() => null);
+        throw new ApiError(failure?.error?.message ?? "Could not export transactions.", response.status);
+      }
+      if (!response.headers.get("Content-Type")?.startsWith("text/csv")) {
+        throw new ApiError("The shop service returned an unreadable CSV.");
+      }
+      const file = await response.blob();
+      if (controller.signal.aborted || !shopConnected()) return;
+      const filename = response.headers.get("Content-Disposition")?.match(/filename="(akmvv-transactions-\d{4}-\d{2}-\d{2}\.csv)"/)?.[1]
+        ?? `akmvv-transactions-${today()}.csv`;
+      const url = URL.createObjectURL(file);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.append(link);
+      try {
+        link.click();
+      } finally {
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch (failure) {
+      if (!controller.signal.aborted && shopConnected()) {
+        setError(failure instanceof ApiError ? failure : new ApiError("Could not export transactions. Try again."));
+      }
+    } finally {
+      request.current = null;
+      setDownloading(false);
+    }
+  }
+
+  return <>
+    <div><Button tone="secondary" disabled={!online || downloading} onClick={() => void download()}>
+      <Download aria-hidden /> {downloading ? "Exporting CSV…" : "Export CSV"}
+    </Button></div>
+    <ErrorNotice error={error} />
+  </>;
+}
 
 export function TransactionRow({ record }: { record: Transaction }) {
   const title = record.reversal_of ? `${kinds[record.type]} reversal` : kinds[record.type];
@@ -30,7 +90,8 @@ export function HistoryPage({ category }: { category?: "purchase" | "expense" })
   const [search, setSearch] = useState("");
   const [range, setRange] = useState({ from: "", to: "", status: "" });
   const [offset, setOffset] = useState(0);
-  const page = useResource<Page<Transaction>>("/transactions" + query({ type: category ?? filter, search, ...range, limit, offset }));
+  const filters = { type: category ?? filter, search, ...range };
+  const page = useResource<Page<Transaction>>("/transactions" + query({ ...filters, limit, offset }));
   const startOfMonth = today().slice(0, 7) + "-01";
   const totals = useResource<Dashboard>(category === "purchase"
     ? "/dashboard" + query({ from: startOfMonth }) : category === "expense" ? "/dashboard" : "");
@@ -47,7 +108,7 @@ export function HistoryPage({ category }: { category?: "purchase" | "expense" })
       </>}
       <Field label="Search transactions"><input type="search" maxLength={120} placeholder="Find a transaction" value={search}
         onChange={(e) => { setSearch(e.target.value); setOffset(0); }} /></Field>
-      {!category && <div role="group" aria-label="Transaction type" className="filters-scroll">
+      {!category && <div role="group" aria-label="Transaction type" className="actions history-filters">
         {(["", ...Object.keys(kinds)] as (Kind | "")[]).map((type) => <Button key={type} tone={type === filter ? "primary" : "secondary"}
           aria-pressed={type === filter} onClick={() => { setFilter(type); setOffset(0); }}>{type ? kinds[type] : "All"}</Button>)}
       </div>}
@@ -60,6 +121,7 @@ export function HistoryPage({ category }: { category?: "purchase" | "expense" })
           </select></Field>
         </div>
       </details>
+      {!category && <CsvExport filters={query(filters)} />}
       {page.loading && <Loading />}
       <ErrorNotice error={page.error} retry={page.retry} />
       {page.data && <>

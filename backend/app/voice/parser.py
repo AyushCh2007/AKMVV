@@ -1,16 +1,18 @@
 """Extract draft fields without performing inventory or ledger mutations."""
+import re
 from decimal import Decimal
-from typing import TypeVar
+from uuid import UUID
 
 from app.core.business_errors import BusinessError
 from app.models import Customer, Product
-from app.schemas.business import DraftInput, DraftItem, VoiceCandidate, VoiceContext, VoiceIssue
+from app.schemas.business import DraftInput, DraftItem, VoiceContext, VoiceIssue
 from app.voice.lexicon import (
-    ALTERNATIVES, CURRENCY, CUSTOMERS, EXPENSES, PAYMENTS, PRODUCTS, SEPARATORS, TOTAL, UNITS,
+    ALTERNATIVES, CURRENCY, CUSTOMERS, EXPENSES, NUMBER_WORDS, PAYMENTS, PRODUCTS, SEPARATORS, TOTAL, UNITS,
     before, bounded, contains, number, tokens,
 )
+from app.voice.matching import Record, candidate_issue, catalog_order, labels, suggestions
+from app.voice.query import looks_like_query, question_in_transaction
 
-Record = TypeVar("Record", Customer, Product)
 PURCHASE = ("bought", "purchase", "purchased", "kharida", "kharide", "खरीदा", "खरीदे")
 SALE = ("sold", "sale", "becha", "bechi", "बेचा", "बेची", "सोल्ड")
 CREDIT = ("add credit", "add udhaar", "standalone credit", "udhaar jodo", "उधार जोड़ो", "उधार लिखो", "ऐड क्रेडिट")
@@ -25,8 +27,7 @@ ITEM_END = SEPARATORS | ALTERNATIVES | CURRENCY | TOTAL | set(PURCHASE + SALE) |
 def matches(words: list[str], records: list[Record], aliases: dict[str, tuple[str, ...]], *, exact: bool) -> list[Record]:
     spans = []
     for record in records:
-        for label in (record.name, *aliases.get(" ".join(tokens(record.name)), ())):
-            label_words = tokens(label)
+        for label_words in labels(record, aliases):
             if not label_words:
                 continue
             if exact:
@@ -46,25 +47,31 @@ def matches(words: list[str], records: list[Record], aliases: dict[str, tuple[st
     return choices
 
 
-def suggestions(mentions: list[str], records: list[Record], aliases: dict[str, tuple[str, ...]]) -> list[Record]:
-    # One substituted character can suggest a candidate, never resolve the field.
-    return [
-        record for record in records
-        if any(len(mention) >= 4 and len(mention) == len(label) and sum(a != b for a, b in zip(mention, label)) == 1
-               for mention in mentions
-               for label in ("".join(tokens(name)) for name in (record.name, *aliases.get(" ".join(tokens(record.name)), ()))))
-    ]
-
-
 def entity(field: str, choices: list[Record], description: str, context: VoiceContext, *, suggested: list[Record] | None = None) -> Record | None:
     if len(choices) == 1:
         return choices[0]
-    candidates = choices or suggested or []
-    context.issues.append(VoiceIssue(
-        field=field, message=f"Choose the intended {description}." if candidates else f"Provide the {description}.",
-        candidates=[VoiceCandidate(id=row.id, name=row.name) for row in candidates[:20]],
-    ))
+    candidates = sorted(choices, key=catalog_order) if choices else suggested or []
+    context.issues.append(candidate_issue(field, description, candidates))
     return None
+
+
+def customer_mentions(words: list[str]) -> list[list[str]]:
+    after = {"to", "for", "from"}
+    before_name = {"ne", "ने", "ko", "को", "paid", "repaid"}
+    boundaries = ITEM_END | NUMBER_WORDS | set(REPAYMENT) | before_name | {"just", "credit"}
+    mentions = []
+    for index, word in enumerate(words):
+        if word in after:
+            phrase = words[index + 1:index + 8]
+        elif word in before_name:
+            end = index - 1 if index and words[index - 1] == "just" else index
+            phrase = words[max(0, end - 7):end][::-1]
+        else:
+            continue
+        stop = next((i for i, value in enumerate(phrase) if value in boundaries or value.lstrip("+-")[:1].isdigit()), len(phrase))
+        name = phrase[:stop]
+        mentions.append(name if word in after else name[::-1])
+    return mentions
 
 
 def methods(words: list[str]) -> list[str]:
@@ -154,7 +161,7 @@ def extract_items(words: list[str], products: list[Product], context: VoiceConte
         name = following[:end]
         choices = matches(name, products, PRODUCTS, exact=True)
         product = entity(f"items.{index}.product_id", choices, "product", context,
-                         suggested=suggestions(["".join(name)], products, PRODUCTS) if name and not choices else None)
+                         suggested=suggestions([name], products, PRODUCTS) if not choices else None)
         unit = UNITS[words[unit_index]]
         price = explicit_price(following[end:])
         source = "spoken"
@@ -168,7 +175,16 @@ def extract_items(words: list[str], products: list[Product], context: VoiceConte
         items.append(DraftItem(product_id=product.id if product else None, quantity=bounded(value, 3), unit=unit, unit_price=price))
     if not items:
         # Preserve an exact catalog name even when the spoken quantity or unit is missing.
-        product = entity("items.0.product_id", matches(words, products, PRODUCTS, exact=False), "product", context)
+        choices = matches(words, products, PRODUCTS, exact=False)
+        nearby = []
+        if not choices:
+            start = next((i + 1 for i, word in enumerate(words) if word in SALE + PURCHASE), len(words))
+            while start < len(words) and (words[start] in NUMBER_WORDS or words[start][:1].isdigit()):
+                start += 1
+            phrase = words[start:start + 7]
+            stop = next((i for i, word in enumerate(phrase) if word in ITEM_END or word[:1].isdigit()), len(phrase))
+            nearby = suggestions([phrase[:stop]], products, PRODUCTS)
+        product = entity("items.0.product_id", choices, "product", context, suggested=nearby)
         quantity = None
         if product:
             for alias in (product.name, *PRODUCTS.get(" ".join(tokens(product.name)), ())):
@@ -215,8 +231,58 @@ def preferred_amount(words: list[str]) -> tuple[Decimal | None, bool]:
     return value, bool(candidates and value is None)
 
 
+def parse_repayment_follow_up(transcript: str, customer_id: UUID) -> tuple[DraftInput, VoiceContext]:
+    words = tokens(transcript)
+    invalid = BusinessError(
+        "invalid_repayment_follow_up",
+        "Say one repayment for the selected customer, without a name, or clear the context and start a new command.",
+        422, "transcript",
+    )
+    if (not words or not re.fullmatch(r"[a-zA-Z\d\u0900-\u097f₹+\-.,!&\s]+", transcript)
+            or re.search(r"[+-](?!\d)", transcript)):
+        raise invalid
+    subject, *details = words
+    if subject in {"he", "she"}:
+        if details[:1] == ["just"]:
+            details = details[1:]
+        if details[:1] not in (["paid"], ["repaid"]):
+            raise invalid
+        details = details[1:]
+    elif subject in {"usne", "उसने"}:
+        if not details or details[-1] not in {"diye", "die", "दिए", "दिये", "chukaya", "चुकाया"}:
+            raise invalid
+        details = details[:-1]
+        if details[:1] in (["abhi"], ["अभी"]):
+            details = details[1:]
+    else:
+        raise invalid
+
+    payment_tokens = {part for names in PAYMENTS.values() for alias in names for part in tokens(alias)}
+    connectors = {"in", "by", "with", "se", "में", "mein", "से"}
+    split = next((i for i, word in enumerate(details) if word in payment_tokens | connectors), len(details))
+    amount_words, payment_words = details[:split], details[split:]
+    if any(word not in NUMBER_WORDS | CURRENCY | SEPARATORS | ALTERNATIVES and not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", word)
+           for word in amount_words):
+        raise invalid
+    if any(word not in payment_tokens | connectors | SEPARATORS | ALTERNATIVES for word in payment_words):
+        raise invalid
+    amount_parts = [word for word in amount_words if word not in CURRENCY]
+    markers = [i for i, word in enumerate(amount_words) if word in CURRENCY]
+    amount = bounded(number(amount_parts), 2) if markers in ([], [0], [len(amount_words) - 1]) else None
+    choices = methods(payment_words)
+    payment = choices[0] if choices in (["cash"], ["upi"]) and not ALTERNATIVES.intersection(payment_words) else None
+    context = VoiceContext()
+    if amount is None:
+        context.issues.append(VoiceIssue(field="amount", message="Provide one clear repayment amount in rupees."))
+    if payment is None:
+        context.issues.append(VoiceIssue(field="payment_method", message="Choose cash or UPI for this repayment."))
+    return DraftInput(type="repayment", customer_id=customer_id, amount=amount, payment_method=payment), context
+
+
 def parse(transcript: str, products: list[Product], customers: list[Customer]) -> tuple[DraftInput, VoiceContext]:
     words = tokens(transcript)
+    if looks_like_query(words):
+        raise question_in_transaction()
     payment = methods(words)
     name_matches = matches(words, customers, CUSTOMERS, exact=False)
     category = next((label for label, names in EXPENSES.items() if any(contains(words, alias) for alias in names)), None)
@@ -246,6 +312,9 @@ def parse(transcript: str, products: list[Product], customers: list[Customer]) -
     else:
         raise BusinessError("unrecognized_command", "Name a sale, purchase, expense, credit or repayment and try again.", 422, "transcript")
 
+    if any(mark in transcript for mark in "?？"):
+        raise question_in_transaction()
+
     if unclear_amount:
         context.issues.append(VoiceIssue(field="amount", message="Provide one clear total in rupees."))
     values = {"type": kind, "amount": amount}
@@ -256,10 +325,8 @@ def parse(transcript: str, products: list[Product], customers: list[Customer]) -
         else:
             context.issues.append(VoiceIssue(field="payment_method", message="Say the payment method clearly."))
     if kind in {"credit", "repayment"} or kind == "sale" and values.get("payment_method") == "credit":
-        mentions = [words[i - 1] for i in range(1, len(words)) if words[i] in {"ko", "को", "ne", "ने"}]
-        mentions += [words[i + 1] for i in range(len(words) - 1) if words[i] in {"to", "for"}]
         customer = entity("customer_id", name_matches, "customer", context,
-                          suggested=suggestions(mentions, customers, CUSTOMERS) if not name_matches else None)
+                          suggested=suggestions(customer_mentions(words), customers, CUSTOMERS) if not name_matches else None)
         if customer:
             values["customer_id"] = customer.id
     elif kind == "sale" and "payment_method" not in values and len(name_matches) == 1:

@@ -33,6 +33,8 @@ class ProductRead(ReadModel):
     category: str
     unit: str
     stock_qty: Decimal
+    low_stock_threshold: Decimal | None = None
+    low_stock: bool = False
     cost_price: Decimal | None
     selling_price: Decimal
     active: bool

@@ -28,8 +28,9 @@ export function Field({ label, children, hint }: {
 }) {
   const id = useId();
   const hintId = hint ? `${id}-hint` : undefined;
+  const description = [children.props["aria-describedby"], hintId].filter(Boolean).join(" ");
   return <div className="field"><label htmlFor={id}>{label}</label>
-    {cloneElement(children, { id, "aria-describedby": hintId })}
+    {cloneElement(children, { id, "aria-describedby": description || undefined })}
     {hint && <small id={hintId}>{hint}</small>}
   </div>;
 }
@@ -45,14 +46,14 @@ export function Notice({ children, success = false }: { children: ReactNode; suc
 }
 export function Loading() {
   return <section className="card" role="status" aria-label="Loading shop data">
-    <span className="sr-only">Loading shop data…</span>
+    <p className="loading-label">Loading shop data…</p>
     <div className="skeleton" /><div className="skeleton w-2/3" /><div className="skeleton w-4/5" />
   </section>;
 }
 export function Empty({ children }: { children: ReactNode }) {
   return <div className="empty">{children}</div>;
 }
-export function Badge({ children, tone = "rose" }: { children: ReactNode; tone?: "rose" | "success" | "muted" }) {
+export function Badge({ children, tone = "rose" }: { children: ReactNode; tone?: "rose" | "success" | "muted" | "warning" }) {
   return <span className={`badge badge-${tone}`}>{children}</span>;
 }
 export function DataTable({ label, columns, rows }: { label: string; columns: string[]; rows: ReactNode[][] }) {

@@ -1,7 +1,9 @@
+import csv
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from io import StringIO
 from threading import Barrier
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
@@ -10,7 +12,7 @@ from uuid import UUID, uuid4
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, select, text
+from sqlalchemy import create_engine, event, func, select, text
 from sqlalchemy.orm import Session
 
 from app.core.database import engine, get_read_session, get_write_session
@@ -20,6 +22,7 @@ from app.main import app
 from app.models import Customer, Draft, KhataEntry, Product, Shop, StockMovement, Transaction, TransactionItem
 
 API = "/api/v1"
+CSV_EXPORT = API + "/reports/transactions.csv"
 DATE = "2026-11-28"
 RICE, SUGAR, TEA, RAMESH, MEERA = map(
     lambda name: str(seed_id(name)), ("rice", "sugar", "tea", "Ramesh", "Meera Joshi")
@@ -92,6 +95,108 @@ class PhaseTwoTest(TestCase):
 
     def product(self, product=RICE):
         return self.response("GET", f"/products/{product}")
+
+    def test_csv_export_filters_order_and_accounting_columns(self):
+        sale = self.post("sale", payment_method="credit", customer_id=RAMESH, items=[line(price="60.35")])
+        reversal = self.reverse(sale, reason="Wrong entry")
+        purchase = self.post("purchase", supplier_name='राम, "Depot"', items=[line(price="12.34")])
+        with Session(self.db) as session, session.begin():
+            original = session.get(Transaction, UUID(sale["transaction_id"]))
+            original.created_at = datetime(2026, 11, 27, 18, 30, tzinfo=UTC)
+            compensating = session.get(Transaction, UUID(reversal["transaction_id"]))
+            compensating.business_date = date(2026, 11, 29)
+            compensating.created_at = datetime(2026, 11, 28, 18, 30, tzinfo=UTC)
+        filters = {"from": DATE, "to": "2026-11-29", "search": "Rice"}
+        expected = self.client.get(API + "/transactions", params=filters).json()["items"]
+        response = self.client.get(CSV_EXPORT, params=filters)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["Content-Type"], "text/csv; charset=utf-8")
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertRegex(response.headers["Content-Disposition"], r'^attachment; filename="akmvv-transactions-\d{4}-\d{2}-\d{2}\.csv"$')
+        self.assertTrue(response.content.startswith(b"\xef\xbb\xbf"))
+        export = csv.DictReader(StringIO(response.content.decode("utf-8-sig"), newline=""))
+        self.assertEqual(export.fieldnames, [
+            "transaction_id", "business_date", "recorded_at_ist", "type", "customer_name", "supplier_name",
+            "payment_method", "amount_inr", "status", "reversal_of", "category", "description", "reversal_reason",
+        ])
+        rows = list(export)
+        self.assertEqual([row["transaction_id"] for row in rows], [record["id"] for record in expected])
+        by_id = {row["transaction_id"]: row for row in rows}
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(by_id[sale["transaction_id"]]["recorded_at_ist"], "2026-11-28T00:00:00+05:30")
+        self.assertEqual(by_id[sale["transaction_id"]]["amount_inr"], "60.35")
+        self.assertEqual(by_id[sale["transaction_id"]]["status"], "reversed")
+        self.assertEqual(by_id[sale["transaction_id"]]["customer_name"], "Ramesh")
+        self.assertEqual(by_id[purchase["transaction_id"]]["supplier_name"], 'राम, "Depot"')
+        self.assertEqual(by_id[purchase["transaction_id"]]["customer_name"], "")
+        self.assertEqual(by_id[reversal["transaction_id"]]["reversal_of"], sale["transaction_id"])
+        self.assertEqual(by_id[reversal["transaction_id"]]["reversal_reason"], "Wrong entry")
+        only_original = self.client.get(CSV_EXPORT, params={
+            "from": DATE, "to": DATE, "type": "sale", "status": "reversed",
+        })
+        self.assertEqual(
+            [row["transaction_id"] for row in csv.DictReader(StringIO(only_original.content.decode("utf-8-sig")))],
+            [sale["transaction_id"]],
+        )
+
+    def test_csv_export_sanitizes_text_and_is_read_only_and_shop_scoped(self):
+        values = ["=1+1", "+1", "-1", "@SUM(1)", "\tordinary", "\rordinary", "\nordinary",
+                  ' \u200b\x01\uff1d"हिंदी, पाठ"\ncontinued', 'साफ़, "quoted"\nline']
+        ids = []
+        with Session(self.db) as session, session.begin():
+            other = Shop(id=uuid4(), name="Other shop")
+            session.add(other)
+            session.flush()
+            for index, value in enumerate([*values, "Other shop expense"]):
+                record = Transaction(
+                    id=uuid4(), shop_id=DEMO_SHOP_ID if index < len(values) else other.id,
+                    type="expense", business_date=date.fromisoformat(DATE), amount=Decimal("0.07"),
+                    description=value, category="\u2003@Hidden", idempotency_key=f"csv-secret-{index}",
+                    request_fingerprint="a" * 64,
+                )
+                session.add(record)
+                ids.append(str(record.id))
+        before = self.counts()
+        observed = []
+
+        def observe(connection, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().startswith("SELECT") and "FROM transactions" in statement:
+                with connection.connection.cursor() as probe:
+                    probe.execute("SHOW transaction_read_only")
+                    observed.append(probe.fetchone()[0])
+
+        event.listen(self.db, "before_cursor_execute", observe)
+        try:
+            response = self.client.get(CSV_EXPORT, params={"type": "expense"})
+        finally:
+            event.remove(self.db, "before_cursor_execute", observe)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(observed, ["on"])
+        self.assertEqual(self.counts(), before)
+        self.assertNotIn("csv-secret", response.text)
+        rows = {row["transaction_id"]: row for row in csv.DictReader(
+            StringIO(response.content.decode("utf-8-sig"), newline="")
+        )}
+        self.assertEqual(set(rows), set(ids[:-1]))
+        for index, value in enumerate(values):
+            self.assertEqual(rows[ids[index]]["description"], ("'" if index < len(values) - 1 else "") + value)
+            self.assertEqual(rows[ids[index]]["category"], "'\u2003@Hidden")
+            self.assertEqual(rows[ids[index]]["amount_inr"], "0.07")
+
+    def test_csv_export_empty_invalid_and_over_limit(self):
+        empty = self.client.get(CSV_EXPORT, params={"search": "No such entry"})
+        self.assertEqual(empty.status_code, 200)
+        self.assertEqual(len(list(csv.reader(StringIO(empty.content.decode("utf-8-sig"))))), 1)
+        for params in ({"from": "2000-01-02", "to": "2000-01-01"}, {"type": "invalid"}, {"from": "not-a-date"}):
+            self.assertEqual(self.client.get(CSV_EXPORT, params=params).status_code, 422)
+        self.post("expense", amount="1.00", category="Supplies", description="Pens")
+        self.post("expense", amount="2.00", category="Supplies", description="Paper")
+        with patch("app.services.history.EXPORT_ROW_LIMIT", 1):
+            refused = self.client.get(CSV_EXPORT)
+        self.assertEqual(refused.status_code, 422)
+        self.assertEqual(refused.json()["error"]["code"], "export_too_large")
+        self.assertIn("Narrow the filters", refused.json()["error"]["message"])
+        self.assertNotIn("Content-Disposition", refused.headers)
 
     def ledger(self, customer=RAMESH):
         return self.response("GET", f"/customers/{customer}/ledger")
@@ -181,6 +286,72 @@ class PhaseTwoTest(TestCase):
         self.assertEqual(self.product()["stock_qty"], "22.500")
         self.assertEqual(self.ledger()["balance"], "0.00")
         self.assert_reconciled()
+
+    def test_low_stock_threshold_validation_and_unit_change(self):
+        def patch_threshold(value, expected=200):
+            return self.response("PATCH", f"/products/{RICE}", expected, {"low_stock_threshold": value})
+
+        self.assertIsNone(self.product()["low_stock_threshold"])
+        self.assertFalse(self.product()["low_stock"])
+        before = self.counts()
+        for value, expected in (("24.999", False), ("25", True), ("25.001", True)):
+            updated = patch_threshold(value)
+            self.assertEqual(updated["low_stock"], expected)
+            self.assertEqual(updated["stock_qty"], "25.000")
+        for value in ("-1", "1.1111", "NaN", "100000000000", 0.5, True):
+            patch_threshold(value, 422)
+        self.assertFalse(patch_threshold(None)["low_stock"])
+        self.assertEqual(self.counts(), before)
+        payload = {"name": "Low stock test", "category": "Staples", "unit": "kg", "selling_price": "1",
+                   "low_stock_threshold": "0"}
+        created = self.response("POST", "/products", 201, payload, key="low-stock-create")
+        self.assertEqual(created, self.response("POST", "/products", 201, payload, key="low-stock-create"))
+        self.assertEqual((created["low_stock_threshold"], created["stock_qty"], created["low_stock"]), ("0.000", "0.000", True))
+        path = f"/products/{created['id']}"
+        before = self.counts()
+        self.response("PATCH", path, 422, {"unit": "g", "low_stock_threshold": "0"})
+        changed = self.response("PATCH", path, data={"unit": "g"})
+        self.assertEqual((changed["unit"], changed["low_stock_threshold"], changed["low_stock"]), ("g", None, False))
+        self.assertEqual(self.counts(), before)
+        self.response("PATCH", f"/products/{RICE}", 409, {"unit": "g"})
+
+    def test_low_stock_filter_and_dashboard_remain_active_and_shop_scoped(self):
+        before = self.counts()
+        with Session(self.db) as session, session.begin():
+            shop = Shop(id=uuid4(), name="Other shop")
+            session.add(shop)
+            session.flush()
+            other = Product(id=uuid4(), shop_id=shop.id, name="Other stock", normalized_name="other stock",
+                            category="Staples", unit="kg", selling_price=Decimal("1"), low_stock_threshold=Decimal("1"))
+            session.add(other)
+            other_id = str(other.id)
+        self.response("PATCH", f"/products/{other_id}", 404, {"low_stock_threshold": "2"})
+        for product in (RICE, SUGAR):
+            self.response("PATCH", f"/products/{product}", data={"low_stock_threshold": "25"})
+        self.response("PATCH", f"/products/{SUGAR}", data={"active": False})
+        self.assertFalse(self.product(SUGAR)["low_stock"])
+        items = self.response("GET", "/products?low_stock=true&search=rice")["items"]
+        self.assertEqual([item["id"] for item in items], [RICE])
+        self.assertEqual(self.response("GET", "/products?low_stock=true&search=sugar")["total"], 0)
+        self.assertEqual(self.response("GET", "/dashboard")["low_stock_count"], 1)
+        self.assertEqual(self.counts(), before)
+
+    def test_low_stock_follows_confirmed_stock_and_reversal_only(self):
+        self.response("PATCH", f"/products/{RICE}", data={"low_stock_threshold": "24.000"})
+        sale = self.draft("sale", payment_method="credit", customer_id=RAMESH, items=[line(quantity="2")])
+        self.assertFalse(self.product()["low_stock"])
+        self.confirm(sale)
+        self.assertEqual((self.product()["stock_qty"], self.product()["low_stock"]), ("23.000", True))
+        self.post("repayment", customer_id=RAMESH, payment_method="cash", amount="100")
+        self.post("expense", amount="10", category="Test supplies", description="Paper labels")
+        self.assertEqual((self.product()["stock_qty"], self.product()["low_stock"]), ("23.000", True))
+        purchase = self.post("purchase", items=[line(quantity="2")])
+        self.assertEqual((self.product()["stock_qty"], self.product()["low_stock"]), ("25.000", False))
+        self.reverse(purchase)
+        self.assertTrue(self.product()["low_stock"])
+        self.response("POST", f"/products/{RICE}/adjustments", data={"confirmed": True, "quantity_delta": "1",
+                      "reason": "Stocktake"}, key="low-stock-adjustment")
+        self.assertEqual((self.product()["stock_qty"], self.product()["low_stock"]), ("24.000", True))
 
     def test_purchases_weighted_average_and_valuation_reversal(self):
         first = self.post("purchase", supplier_name="Sample supplier", items=[line(quantity="5", price="70")])

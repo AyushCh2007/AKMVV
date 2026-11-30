@@ -61,8 +61,9 @@ def get_products(
     category: Annotated[str | None, Query(max_length=120)] = None,
     limit: Limit = 50,
     offset: Offset = 0,
+    low_stock: bool = False,
 ) -> Page[ProductRead]:
-    return catalog.list_products(session, search, category, limit, offset)
+    return catalog.list_products(session, search, category, limit, offset, low_stock)
 
 
 @router.get("/products/{product_id}")

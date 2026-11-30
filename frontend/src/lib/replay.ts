@@ -3,6 +3,16 @@ import { api, ApiError } from "./api";
 
 export type Attempt<T> = { key: string; body: T };
 
+const pendingInMemory = new Set<string>();
+
+export function hasUnresolvedReplay() {
+  if (pendingInMemory.size) return true;
+  try {
+    return Object.keys(sessionStorage).some((slot) => slot === "akmvv:opening-stock" ||
+      slot.startsWith("akmvv:write:") || (slot.startsWith("akmvv:draft:") && slot.endsWith(":confirmation")));
+  } catch { return false; }
+}
+
 export function restore<T>(slot: string): T | null {
   try { return JSON.parse(sessionStorage.getItem(slot) ?? "null") as T | null; }
   catch { return null; }
@@ -25,6 +35,7 @@ export function useReplay<T>(slot: string) {
     running.current = true;
     const pending = attempt ?? { key: crypto.randomUUID(), body };
     setAttempt(pending);
+    pendingInMemory.add(slot);
     store(slot, pending);
     setBusy(true);
     setError(undefined);
@@ -32,12 +43,14 @@ export function useReplay<T>(slot: string) {
       const result = await api<R>(path, { method: "POST", key: pending.key, body: pending.body });
       setAttempt(null);
       store(slot, null);
+      pendingInMemory.delete(slot);
       return result;
     } catch (cause) {
       setError(cause);
       if (cause instanceof ApiError && !cause.uncertain) {
         setAttempt(null);
         store(slot, null);
+        pendingInMemory.delete(slot);
       }
     } finally {
       running.current = false;

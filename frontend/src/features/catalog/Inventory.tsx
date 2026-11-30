@@ -6,37 +6,45 @@ import { Action, Badge, Button, Card, Empty, ErrorNotice, Field, Header, Loading
 import { api, query, useResource } from "../../lib/api";
 import { useProducts } from "../../lib/catalog";
 import { type Movement, type Page, type Product, type Unit, units } from "../../lib/contracts";
-import { day, label, money, quantity } from "../../lib/format";
+import { day, label, money, quantity, stockQuantity, unitLabel } from "../../lib/format";
 import { useReplay } from "../../lib/replay";
 
 const limit = 12;
-export function Inventory() {
+export function Inventory({ initialLowStock = false }: { initialLowStock?: boolean }) {
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("");
+  const [lowStock, setLowStock] = useState(initialLowStock);
   const [offset, setOffset] = useState(0);
   const catalog = useProducts();
-  const data = useResource<Page<Product>>("/products" + query({ search, category, offset, limit }));
+  const data = useResource<Page<Product>>("/products" + query({ search, category, offset, limit, low_stock: lowStock ? "true" : undefined }));
   const categories = [...new Set(catalog.data.map((item) => item.category))].sort();
   return <>
     <Header title="Inventory" actions={<Action to="/inventory/new"><Plus aria-hidden /> Add product</Action>} />
     <div className="stack">
-      <Field label="Search products"><input type="search" maxLength={120} placeholder="Find a product" value={search}
-        onChange={(event) => { setSearch(event.target.value); setOffset(0); }} /></Field>
-      <div role="group" aria-label="Product category" className="filters-scroll">
-        {["", ...categories].map((value) => <Button key={value} tone={category === value ? "primary" : "secondary"}
-          aria-pressed={category === value} onClick={() => { setCategory(value); setOffset(0); }}>{value || "All"}</Button>)}
+      <div className="filter-grid">
+        <Field label="Search products"><input type="search" maxLength={120} placeholder="Find a product" value={search}
+          onChange={(event) => { setSearch(event.target.value); setOffset(0); }} /></Field>
+        <Field label="Product category"><select value={category} onChange={(event) => {
+          setCategory(event.target.value); setOffset(0);
+        }}>
+          <option value="">All categories</option>
+          {categories.map((value) => <option key={value}>{value}</option>)}
+        </select></Field>
       </div>
       <ErrorNotice error={catalog.error} retry={catalog.retry} />
+      <div><Button tone={lowStock ? "primary" : "secondary"} aria-pressed={lowStock}
+        onClick={() => { setLowStock(!lowStock); setOffset(0); }}>Low stock only</Button></div>
       {data.loading && <Loading />}
       <ErrorNotice error={data.error} retry={data.retry} />
       {data.data && <>
         <p className="text-sm text-secondary">{data.data.total} {data.data.total === 1 ? "product" : "products"}</p>
-        {!data.data.items.length && <Empty>{search || category ? "No products match your filters." : "No products yet."}</Empty>}
+        {!data.data.items.length && <Empty>{search || category || lowStock ? "No products match your filters." : "No products yet."}</Empty>}
         {data.data.items.map((item) => <Link key={item.id} className="entry-row" href={`/inventory/${item.id}`}>
           <div className="flex min-w-0 items-center gap-3"><span className="icon-tile"><Package aria-hidden /></span>
-            <div><strong>{item.name}</strong><small>{item.category} · {quantity(item.stock_qty)} {item.unit} in stock</small></div>
+            <div className="min-w-0"><strong dir="auto">{item.name}</strong><small>{item.category} · {stockQuantity(item.stock_qty, item.unit)} in stock</small>
+              {item.low_stock && <Badge tone="warning">Low stock</Badge>}</div>
           </div>
-          <span className="entry-value">{money(item.selling_price)}<small className="block">per {item.unit}</small></span>
+          <span className="entry-value">{money(item.selling_price)}<small className="block">per {unitLabel(item.unit)}</small></span>
         </Link>)}
         <Pager {...data.data} onPage={setOffset} />
       </>}
@@ -59,13 +67,15 @@ export function ProductDetail({ id }: { id: string }) {
       {item && <>
         <Card>
           <div className="stack">
-            <div className="actions"><Badge>{item.category}</Badge>{!item.active && <Badge tone="muted">Archived</Badge>}</div>
+            <div className="actions"><Badge>{item.category}</Badge>{!item.active && <Badge tone="muted">Archived</Badge>}
+              {item.low_stock && <Badge tone="warning">Low stock</Badge>}</div>
             <h2>{item.name}</h2>
             <div><div className="text-sm text-secondary">Available stock</div>
-              <strong data-testid="product-stock" className="metric-value">{quantity(item.stock_qty)} {item.unit}</strong></div>
+              <strong data-testid="product-stock" className="metric-value">{stockQuantity(item.stock_qty, item.unit)}</strong></div>
             <dl className="detail-data">
               <div><dt>Selling price</dt><dd>{money(item.selling_price)} / {item.unit}</dd></div>
               <div><dt>Cost price</dt><dd>{money(item.cost_price)}{item.cost_price !== null ? ` / ${item.unit}` : ""}</dd></div>
+              <div><dt>Low-stock threshold</dt><dd>{item.low_stock_threshold == null ? "Disabled" : stockQuantity(item.low_stock_threshold, item.unit)}</dd></div>
             </dl>
             <div><ReviewAction title="Adjust stock" unit={item.unit} endpoint={`/products/${id}/adjustments`}
               explanation="The adjustment records a stock movement with the previous and updated quantities."
@@ -79,8 +89,8 @@ export function ProductDetail({ id }: { id: string }) {
         {moves.data && <>
           {!moves.data.items.length && <Empty>No stock movements yet.</Empty>}
           {moves.data.items.map((move) => <Link className="entry-row" key={move.id} href={`/history/${move.transaction_id}`}>
-            <span><strong>{label(move.reason)}</strong><small>{day(move.created_at)} · {quantity(move.quantity_before)} → {quantity(move.quantity_after)} {item.unit}</small></span>
-            <span className="entry-value">{Number(move.quantity_delta) > 0 ? "+" : ""}{quantity(move.quantity_delta)} {item.unit}</span>
+            <span><strong>{label(move.reason)}</strong><small>{day(move.created_at)} · {quantity(move.quantity_before)} → {stockQuantity(move.quantity_after, item.unit)}</small></span>
+            <span className="entry-value">{Number(move.quantity_delta) > 0 ? "+" : ""}{stockQuantity(move.quantity_delta, item.unit)}</span>
           </Link>)}
           <Pager {...moves.data} onPage={setOffset} />
         </>}
@@ -91,6 +101,7 @@ export function ProductDetail({ id }: { id: string }) {
 
 type ProductBody = {
   name: string; category: string; unit: Unit; selling_price: string; cost_price: string | null;
+  low_stock_threshold: string | null;
   initial_stock?: string; active?: boolean;
 };
 
@@ -113,12 +124,14 @@ function ProductForm({ product }: { product?: Product }) {
   const [form, setForm] = useState<ProductBody>({
     name: initial?.name ?? "", category: initial?.category ?? "", unit: initial?.unit ?? "kg",
     selling_price: initial?.selling_price ?? "", cost_price: initial?.cost_price ?? "",
+    low_stock_threshold: initial?.low_stock_threshold ?? null,
     ...(product ? { active: product.active } : { initial_stock: opening.attempt?.body.initial_stock ?? "0" }),
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>();
   const working = useRef(false);
   const pending = !product && opening.attempt;
+  const unitChanged = Boolean(product && product.unit !== form.unit);
   const set = <K extends keyof ProductBody>(key: K, value: ProductBody[K]) => setForm((previous) => ({ ...previous, [key]: value }));
 
   async function save(event: FormEvent) {
@@ -127,7 +140,7 @@ function ProductForm({ product }: { product?: Product }) {
     working.current = true;
     setSaving(true);
     setError(undefined);
-    const body = { ...form, cost_price: form.cost_price || null };
+    const body = { ...form, cost_price: form.cost_price || null, low_stock_threshold: unitChanged ? null : form.low_stock_threshold || null };
     try {
       const result = product
         ? await api<Product>(`/products/${product.id}`, { method: "PATCH", body })
@@ -146,10 +159,15 @@ function ProductForm({ product }: { product?: Product }) {
         <Field label="Product name"><input required value={form.name} maxLength={120} onChange={(e) => set("name", e.target.value)} /></Field>
         <Field label="Category"><input required value={form.category} maxLength={120} onChange={(e) => set("category", e.target.value)} /></Field>
         <Field label="Unit"><select value={form.unit} onChange={(e) => set("unit", e.target.value as Unit)}>{units.map((unit) => <option key={unit}>{unit}</option>)}</select></Field>
-        {product ? <Field label="Current stock" hint="Use Adjust stock on the product page."><input readOnly value={`${quantity(product.stock_qty)} ${product.unit}`} /></Field>
+        {product ? <Field label="Current stock" hint="Use Adjust stock on the product page."><input readOnly value={stockQuantity(product.stock_qty, product.unit)} /></Field>
           : <Field label="Opening stock"><input required inputMode="decimal" pattern="[0-9]+(\.[0-9]{1,3})?" value={form.initial_stock} onChange={(e) => set("initial_stock", e.target.value)} /></Field>}
         <Field label="Cost price (₹)"><input inputMode="decimal" pattern="[0-9]+(\.[0-9]{1,2})?" value={form.cost_price ?? ""} onChange={(e) => set("cost_price", e.target.value)} /></Field>
         <Field label="Selling price (₹)"><input required inputMode="decimal" pattern="[0-9]+(\.[0-9]{1,2})?" value={form.selling_price} onChange={(e) => set("selling_price", e.target.value)} /></Field>
+        <Field label={`Low-stock threshold (${form.unit})`}
+          hint={unitChanged ? "Save the new unit before setting a threshold." : "Leave blank to disable the alert."}>
+          <input disabled={unitChanged} inputMode="decimal" pattern="[0-9]+(\.[0-9]{1,3})?"
+            value={unitChanged ? "" : form.low_stock_threshold ?? ""} onChange={(e) => set("low_stock_threshold", e.target.value || null)} />
+        </Field>
         {product && <Field label="Listing status"><select value={form.active ? "active" : "archived"} onChange={(e) => set("active", e.target.value === "active")}>
           <option value="active">Active</option><option value="archived">Archived</option>
         </select></Field>}

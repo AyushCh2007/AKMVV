@@ -15,6 +15,7 @@ from app.schemas.business import (
 from app.schemas.catalog import CustomerSummary, Page, ProductRead, ShopRead
 from app.schemas.dashboard import DashboardRead
 from app.services import catalog_write, dashboard, drafts, history
+from app.services.posting import business_day
 
 router = APIRouter(tags=["business"])
 WriteSession = Annotated[Session, Depends(get_write_session)]
@@ -131,6 +132,22 @@ def list_transactions(
     search: Search = "", limit: Limit = 50, offset: Offset = 0,
 ) -> Page[TransactionSummary]:
     return history.list_transactions(session, type, status, start, end, search, limit, offset)
+
+
+@router.get("/reports/transactions.csv", response_class=Response, responses={200: {"content": {"text/csv": {}}}})
+def export_transactions(
+    session: ReadSession, type: TransactionType | None = None, status: TransactionStatus | None = None,
+    start: Annotated[Day | None, Query(alias="from")] = None,
+    end: Annotated[Day | None, Query(alias="to")] = None, search: Search = "",
+) -> Response:
+    return Response(
+        history.export_transactions(session, type, status, start, end, search),
+        media_type="text/csv",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="akmvv-transactions-{business_day().isoformat()}.csv"',
+        },
+    )
 
 
 @router.get("/dashboard")

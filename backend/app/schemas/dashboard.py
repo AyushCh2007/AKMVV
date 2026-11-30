@@ -25,6 +25,7 @@ class DashboardRead(BaseModel):
     purchases: Decimal
     expenses: Decimal
     outstanding_dues: Decimal
+    low_stock_count: int
     cogs: Decimal | None
     gross_profit: Decimal | None
     estimated_profit: Decimal | None

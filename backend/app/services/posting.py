@@ -114,35 +114,50 @@ def resulting_stock(product: Product, delta: Decimal) -> Decimal:
     return after
 
 
-def add_transaction(session: Session, key: str, digest: str, **values) -> Transaction:
-    record = Transaction(shop_id=DEMO_SHOP_ID, idempotency_key=key, request_fingerprint=digest, **values)
+def recorded_times(seed_at: datetime | None) -> dict[str, datetime]:
+    return {"created_at": seed_at, "updated_at": seed_at} if seed_at is not None else {}
+
+
+def add_transaction(session: Session, key: str, digest: str, *, seed_at: datetime | None = None, **values) -> Transaction:
+    record = Transaction(
+        shop_id=DEMO_SHOP_ID, idempotency_key=key, request_fingerprint=digest,
+        **recorded_times(seed_at), **values,
+    )
     session.add(record)
     session.flush()
     return record
 
 
-def next_event_time(previous: datetime | None) -> datetime:
-    now = datetime.now(UTC)
+def next_event_time(previous: datetime | None, seed_at: datetime | None = None) -> datetime:
+    now = seed_at if seed_at is not None else datetime.now(UTC)
+    if seed_at is not None and previous is not None and now <= previous:
+        raise ValueError("Demo events must be posted in chronological order.")
     return max(now, previous + timedelta(microseconds=1)) if previous else now
 
 
-def move_stock(session: Session, transaction: Transaction, product: Product, delta: Decimal, reason: str) -> None:
+def move_stock(
+    session: Session, transaction: Transaction, product: Product, delta: Decimal, reason: str,
+    *, seed_at: datetime | None = None,
+) -> None:
     after = resulting_stock(product, delta)
     newest = session.scalar(select(func.max(StockMovement.created_at)).where(
         StockMovement.shop_id == DEMO_SHOP_ID, StockMovement.product_id == product.id
     ))
     # Order movements by when they took effect under the product lock.
-    created = next_event_time(newest)
+    created = next_event_time(newest, seed_at)
     session.add(StockMovement(
         shop_id=DEMO_SHOP_ID, transaction_id=transaction.id, product_id=product.id,
         quantity_delta=delta, quantity_before=product.stock_qty, quantity_after=after,
         reason=reason, cost_snapshot=product.cost_price, created_at=created, updated_at=created,
     ))
     product.stock_qty = after
+    if seed_at is not None:
+        product.updated_at = created
 
 
 def add_ledger(
-    session: Session, transaction: Transaction, customer: Customer, delta: Decimal, balance: Decimal, reason: str
+    session: Session, transaction: Transaction, customer: Customer, delta: Decimal, balance: Decimal, reason: str,
+    *, seed_at: datetime | None = None,
 ) -> None:
     after = balance + delta
     if after < 0:
@@ -150,7 +165,7 @@ def add_ledger(
     newest = session.scalar(select(func.max(KhataEntry.created_at)).where(
         KhataEntry.shop_id == DEMO_SHOP_ID, KhataEntry.customer_id == customer.id
     ))
-    created = next_event_time(newest)
+    created = next_event_time(newest, seed_at)
     session.add(KhataEntry(
         shop_id=DEMO_SHOP_ID, transaction_id=transaction.id, customer_id=customer.id,
         amount_delta=delta, balance_after=after, reason=reason, created_at=created, updated_at=created,
@@ -281,11 +296,13 @@ def prepare(session: Session, data: DraftInput, *, lock: bool) -> Prepared:
     return Prepared(total, products, deltas, costs_after, customer, balance)
 
 
-def post_transaction(session: Session, data: DraftInput, key: str, digest: str) -> Transaction:
+def post_transaction(
+    session: Session, data: DraftInput, key: str, digest: str, *, seed_at: datetime | None = None,
+) -> Transaction:
     prepared = prepare(session, data, lock=True)
     customer = prepared.customer
     transaction = add_transaction(
-        session, key, digest, type=data.type, business_date=data.business_date or business_day(),
+        session, key, digest, seed_at=seed_at, type=data.type, business_date=data.business_date or business_day(),
         amount=prepared.total, payment_method=data.payment_method, customer_id=data.customer_id,
         customer_name_snapshot=customer.name if customer else None, supplier_name=data.supplier_name,
         category=data.category, description=data.description,
@@ -297,15 +314,15 @@ def post_transaction(session: Session, data: DraftInput, key: str, digest: str) 
             shop_id=DEMO_SHOP_ID, transaction_id=transaction.id, product_id=product.id,
             quantity=item.quantity, unit_price=item.unit_price, line_total=line_total(item),
             product_name_snapshot=product.name, unit_snapshot=item.unit or product.unit,
-            cost_snapshot=product.cost_price,
+            cost_snapshot=product.cost_price, **recorded_times(seed_at),
         ))
     for key_id, delta in prepared.stock_deltas.items():
         product = prepared.products[key_id]
-        move_stock(session, transaction, product, delta, data.type)
+        move_stock(session, transaction, product, delta, data.type, seed_at=seed_at)
         if data.type == "purchase":
             product.cost_price = prepared.costs_after[key_id]
     if customer and (data.type in {"credit", "repayment"} or data.payment_method == "credit"):
         delta = -prepared.total if data.type == "repayment" else prepared.total
         reason = "credit_sale" if data.type == "sale" else data.type
-        add_ledger(session, transaction, customer, delta, prepared.balance, reason)
+        add_ledger(session, transaction, customer, delta, prepared.balance, reason, seed_at=seed_at)
     return transaction

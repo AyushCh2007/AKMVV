@@ -6,7 +6,19 @@ const shellRoute = /^\/(?:$|(?:inventory|khata|history|purchases|expenses|more|s
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(cacheName).then((cache) =>
     cache.addAll([...staticUrls].map((url) => new Request(url, { cache: "reload" })))));
-  // Keep the current worker in charge until all of its app windows have closed.
+});
+
+self.addEventListener("message", (event) => {
+  const reply = event.ports[0];
+  if (event.data?.type !== "AKMVV_ACTIVATE_UPDATE" || !reply || !event.source?.id) return;
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    if (windows.some((client) => client.id !== event.source.id && shellRoute.test(new URL(client.url).pathname))) {
+      reply.postMessage({ error: "Close the other AKMVV tabs or windows, then try again." });
+      return;
+    }
+    await self.skipWaiting();
+  })().catch(() => reply.postMessage({ error: "The update could not be activated. Try again." })));
 });
 
 self.addEventListener("activate", (event) => {

@@ -1,31 +1,33 @@
-from datetime import UTC, datetime
+import argparse
+import os
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from hashlib import sha256
-from uuid import UUID, uuid5
+from uuid import UUID
 
-from sqlalchemy import insert
+from sqlalchemy import insert, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.core.database import engine
-from app.core.demo import DEMO_SHOP_ID
+from app.core.demo import DEMO_SHOP_ID, seed_id
 from app.models import Customer, KhataEntry, Product, Shop, StockMovement, Transaction
 
 SEED_TIME = datetime(2026, 11, 28, 4, 30, tzinfo=UTC)
 
 
-def seed_id(name: str) -> UUID:
-    return uuid5(DEMO_SHOP_ID, name)
+def claim_shop(session: Session, name: str, opened_at: datetime) -> UUID | None:
+    return session.execute(
+        pg_insert(Shop)
+        .values(id=DEMO_SHOP_ID, name=name, created_at=opened_at, updated_at=opened_at)
+        .on_conflict_do_nothing(index_elements=[Shop.id])
+        .returning(Shop.id)
+    ).scalar_one_or_none()
 
 
 def seed_demo(session: Session) -> bool:
     timestamps = {"created_at": SEED_TIME, "updated_at": SEED_TIME}
-    shop = session.execute(
-        pg_insert(Shop)
-        .values(id=DEMO_SHOP_ID, name="Ayush Kirana", **timestamps)
-        .on_conflict_do_nothing(index_elements=[Shop.id])
-        .returning(Shop.id)
-    ).scalar_one_or_none()
+    shop = claim_shop(session, "Ayush Kirana", SEED_TIME)
     if shop is None:
         return False
 
@@ -84,6 +86,37 @@ def seed_demo(session: Session) -> bool:
     return True
 
 
-if __name__ == "__main__":
+def seed_rich_demo(session: Session, reference_date: date | None = None) -> bool:
+    from app.core.rich_demo import DAYS, populate_demo
+    from app.services.posting import KOLKATA
+
+    if session.scalar(select(Shop.id).limit(1)) is not None:
+        return False
+    now = datetime.now(KOLKATA)
+    last_day = reference_date or now.date()
+    if last_day > now.date():
+        raise ValueError("The demo reference date cannot be in the future.")
+    first_day = last_day - timedelta(days=DAYS - 1)
+    opened_at = datetime.combine(first_day, time(7), KOLKATA)
+    if claim_shop(session, "Ayush Kirana (Fictional Demo)", opened_at) is None:
+        return False
+    populate_demo(session, opened_at, last_day, now)
+    return True
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Initialize an empty fictional AKMVV shop.")
+    parser.add_argument("--mode", choices=("rich", "minimal"), default=os.getenv("AKMVV_SEED_MODE", "rich"))
+    parser.add_argument("--reference-date", type=date.fromisoformat, default=os.getenv("AKMVV_SEED_REFERENCE_DATE") or None)
+    args = parser.parse_args()
+    if args.mode not in {"rich", "minimal"}:
+        parser.error("AKMVV_SEED_MODE must be rich or minimal.")
+    if args.mode == "minimal" and args.reference_date is not None:
+        parser.error("A reference date applies only to rich mode.")
     with Session(engine) as session, session.begin():
-        seed_demo(session)
+        initialized = seed_demo(session) if args.mode == "minimal" else seed_rich_demo(session, args.reference_date)
+    print(f"Initialized {args.mode} fictional demo." if initialized else "Existing shop preserved.")
+
+
+if __name__ == "__main__":
+    main()

@@ -119,7 +119,7 @@ P0 uses an English UI with English, Hindi and Hinglish voice input and Hindi scr
 
 ### Correction and audio feedback rules
 
--   The initial command creates a pending draft. Only confirmation can post a transaction or change stock or the ledger. Yes/no can be spoken or tapped. An ambiguous reply leaves the draft pending.
+-   The initial command creates a pending draft. Posting requires activating **Confirm and save** by click, tap or keyboard after reviewing the latest version. Spoken replies leave the draft pending.
 -   Maximum two voice correction attempts per incorrect field; after two unsuccessful attempts recommend manual entry. Manual input is available from the first attempt. For poor audio, allow two retries then manual fallback. Preserve recognised fields. Reconfirm after any correction. Cancel discards pending transaction.
 -   Example: merchant says Ramesh owes ₹150; transcript gives ₹1,500. Show amount and ask confirmation. On rejection ask for corrected amount only. After two failed voice retries, show numeric keyboard input. Review corrected ₹150 before save.
 -   Audio feedback copy: "I couldn't hear you. Please speak again." / "Your voice is too low. Please speak closer to the microphone." / "Your voice wasn't clear. Please repeat your command." / "There may be too much background noise." / "I understood the customer, but couldn't identify the amount." / "Please enter the details manually." / "Voice services are temporarily unavailable. You can continue by typing."
@@ -139,8 +139,10 @@ P0 uses an English UI with English, Hindi and Hinglish voice input and Hindi scr
 ## 8. P1 design backlog --- only after stable P0
 
 -   Advanced contextual follow-ups (e.g., "Usne abhi 100 rupaye diye" resolves previous customer only when unambiguous).
--   Intelligent clarification beyond basic correction; advanced fuzzy product/customer matching; enhanced conversational voice feedback.
--   Voice business queries and results (sales, stock, dues, profit); low-stock alerts; supplier list/details; report generation and CSV export; enhanced shop profile if needed.
+-   Phase 6.1 shows **Continue by voice** on eligible voice credit-sale receipts. The existing voice dialog identifies the selected customer and offers a way to clear the context. The standard repayment editor handles clarification and explicit confirmation.
+-   Voice clarification uses explicit product and customer choices with a manual fallback in the existing dialog and editor. Current stock and outstanding balance answers stay in the voice dialog. Acknowledged receipts and query results show localized summaries with optional speech.
+-   Low-stock alerts use the existing inventory badge, filters and dashboard links. Product forms show the threshold in the product's inventory unit. History keeps its filters and includes an **Export CSV** action with progress and error feedback.
+-   Supplier management and enhanced shop profiles are deferred until after submission.
 -   Five additional design deliverables: voice query results, advanced contextual conversation, low-stock alerts, supplier listing/details, reports/export. Authentication remains deferred. P2 includes Bengali, OCR, barcode, advanced AI, multi-shop/employee accounts and other future extensions.
 
 ## 9. Figma organisation and component system

@@ -240,7 +240,7 @@ test("new shell waits for every existing client without interrupting an active m
     await dialog.getByText("Listening…", { exact: true }).waitFor();
     changed = true;
     await page.evaluate(async () => (await navigator.serviceWorker.ready).update());
-    await page.getByText(/An update is ready/).waitFor();
+    await page.getByText("An AKMVV update is ready.").waitFor();
     assert.equal(await dialog.getByText("Listening…", { exact: true }).isVisible(), true);
     await page.close();
     assert.ok(await recording.evaluate(async () => Boolean((await navigator.serviceWorker.ready).waiting)));
@@ -253,5 +253,150 @@ test("new shell waits for every existing client without interrupting an active m
   } finally {
     await ctx.close();
     await new Promise((resolve) => proxy.close(resolve));
+  }
+});
+
+async function updateProxy() {
+  let version = "";
+  const proxy = createServer(async (request, response) => {
+    try {
+      const upstream = await fetch(new URL(request.url, origin));
+      const body = Buffer.from(await upstream.arrayBuffer());
+      response.writeHead(upstream.status, { "Content-Type": upstream.headers.get("content-type") ?? "text/plain", "Cache-Control": "no-store" });
+      if (request.url === "/sw.js" && version) {
+        response.end(body.toString().replace(/(const cacheName = prefix \+ ")[a-f0-9]+/, `$1${version}`));
+      } else if (request.url === "/index.html" && version) {
+        response.end(body.toString().replace("</head>", `<meta name="test-build" content="${version}"></head>`));
+      } else response.end(body);
+    } catch { response.writeHead(502).end(); }
+  });
+  await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  return {
+    address: `http://127.0.0.1:${proxy.address().port}`,
+    async update(page, value) {
+      version = value;
+      await page.evaluate(async () => (await navigator.serviceWorker.ready).update());
+      await page.getByText("An AKMVV update is ready.").first().waitFor();
+    },
+    close: () => new Promise((resolve) => proxy.close(resolve)),
+  };
+}
+
+test("waiting update can be deferred and activated explicitly with a single reload and cache cleanup", async () => {
+  const proxy = await updateProxy();
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  try {
+    await page.addInitScript(() => {
+      sessionStorage.setItem("test-loads", String(Number(sessionStorage.getItem("test-loads")) + 1));
+    });
+    await controlled(page, proxy.address);
+    const update = page.getByRole("button", { name: "Update and reload" });
+    assert.equal(await update.count(), 0);
+    await proxy.update(page, "phase7-explicit");
+    await page.getByRole("button", { name: "Later", exact: true }).click();
+    await update.waitFor({ state: "hidden" });
+    await page.getByRole("link", { name: "More", exact: true }).click();
+    assert.equal(await update.count(), 0);
+    await page.getByRole("link", { name: /^Settings/ }).click();
+    await update.waitFor();
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("test-loads")), "1");
+    await Promise.all([page.waitForEvent("load"), update.click()]);
+    await page.getByRole("heading", { name: "Settings", exact: true }).waitFor();
+    assert.equal(await page.locator('meta[name="test-build"]').getAttribute("content"), "phase7-explicit");
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("test-loads")), "2");
+    assert.equal(await update.count(), 0);
+    await page.waitForFunction(async () => (await caches.keys()).join() === "akmvv-static-phase7-explicit");
+    await page.evaluate(async () => (await navigator.serviceWorker.ready).update());
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("test-loads")), "2");
+  } finally {
+    await page.context().close();
+    await proxy.close();
+  }
+});
+
+test("update preserves unsaved form entry, review, in-flight confirmation and uncertain recovery", async () => {
+  const proxy = await updateProxy();
+  const page = await browser.newPage();
+  let finishSave;
+  const saveGate = new Promise((resolve) => { finishSave = resolve; });
+  try {
+    await page.route("**/api/v1/drafts", (route) => route.fulfill({ status: 201, json: {
+      draft_id: "2b2b4985-1891-4f00-ae93-284d18d7858c", version: 1, status: "pending",
+      payload: route.request().postDataJSON(), calculated_total: "13.00",
+      missing_fields: [], warnings: [], can_confirm: true, correction_counts: {},
+    } }));
+    let confirmations = 0;
+    await page.route("**/api/v1/drafts/*/confirm", async (route) => {
+      confirmations++;
+      await saveGate;
+      await route.abort("failed");
+    });
+    await controlled(page, proxy.address + "/new/expense");
+    const update = page.getByRole("button", { name: "Update and reload" });
+    await page.getByLabel("Expense category").fill("Transport");
+    await page.getByLabel("Amount (₹)").fill("13");
+    await page.getByLabel("Description", { exact: true }).fill("Fictional cart service");
+    await proxy.update(page, "phase7-form");
+    await update.click();
+    await page.getByText("Finish or leave this form before updating.").waitFor();
+    assert.equal(await page.getByLabel("Amount (₹)").inputValue(), "13");
+    await page.getByRole("button", { name: "Review transaction" }).click();
+    await page.getByRole("heading", { name: "Review expense" }).waitFor();
+    await update.click();
+    await page.getByText("Finish or leave this form before updating.").waitFor();
+    await page.getByRole("button", { name: "Confirm and save" }).click();
+    await page.getByRole("button", { name: "Saving…" }).waitFor();
+    await update.click();
+    await page.getByText(/request is still in progress/).waitFor();
+    finishSave();
+    await page.getByRole("button", { name: "Retry same confirmation" }).waitFor();
+    await page.getByRole("link", { name: "Home", exact: true }).click();
+    await update.click();
+    await page.getByText("Recover the pending save before updating.").waitFor();
+    assert.equal(confirmations, 1);
+    assert.equal(await page.locator('meta[name="test-build"]').count(), 0);
+  } finally {
+    finishSave();
+    await page.context().close();
+    await proxy.close();
+  }
+});
+
+test("recording blocks update in its own dialog and in another tab until closed", async () => {
+  const proxy = await updateProxy();
+  const ctx = await browser.newContext({ permissions: ["microphone"] });
+  try {
+    const page = await ctx.newPage();
+    const recording = await ctx.newPage();
+    await ctx.route("**/api/v1/voice/config", async (route) => {
+      const upstream = await route.fetch();
+      await route.fulfill({ json: { ...await upstream.json(), available: true } });
+    });
+    await controlled(page, proxy.address);
+    await controlled(recording, proxy.address);
+    await recording.getByRole("button", { name: "Speak to AKMVV", exact: true }).click();
+    const dialog = recording.getByRole("dialog");
+    await dialog.getByRole("button", { name: "Start recording" }).click();
+    await dialog.getByText("Listening…", { exact: true }).waitFor();
+    await proxy.update(recording, "phase7-tabs");
+    await dialog.getByRole("button", { name: "Update and reload" }).click();
+    await dialog.getByText(/Finish your recording/).waitFor();
+    const update = page.getByRole("button", { name: "Update and reload" });
+    await update.click();
+    await page.getByText(/Close the other AKMVV tabs/).waitFor();
+    assert.equal(await dialog.getByText("Listening…", { exact: true }).isVisible(), true);
+    await dialog.getByRole("button", { name: "Cancel recording" }).click();
+    await recording.close();
+    await ctx.setOffline(true);
+    await page.getByText(offline).waitFor();
+    await update.click();
+    await page.getByText("Reconnect to the shop before updating.").waitFor();
+    await ctx.setOffline(false);
+    await page.getByTestId("dashboard-sales").waitFor();
+    await Promise.all([page.waitForEvent("load"), update.click()]);
+    assert.equal(await page.locator('meta[name="test-build"]').getAttribute("content"), "phase7-tabs");
+  } finally {
+    await ctx.close();
+    await proxy.close();
   }
 });

@@ -1,4 +1,5 @@
 import os
+from datetime import datetime, timedelta
 from math import pi, sin
 from struct import pack
 import wave
@@ -6,27 +7,30 @@ from decimal import Decimal
 from io import BytesIO
 from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 
 import test_phase2
 from app.core.business_errors import BusinessError
 from app.core.health import WHISPER_MEDIUM
 from app.main import app
-from app.models import Customer, Draft, Product
+from app.models import Customer, Draft, Product, Shop, Transaction
 from app.schemas.voice import VoiceConfig
 from app.voice import speaches
 from app.voice.lexicon import number, tokens
-from app.voice.parser import parse
+from app.voice.matching import suggestions
+from app.voice.parser import parse, parse_repayment_follow_up
 from app.voice.quality import usable_transcript
+from app.voice.query import parse_query
 
 SALE = "Ramesh ko 2 kilo chawal aur 1 kilo chini diya, total 180 rupaye udhaar mein."
 PHYSICAL_SALE = "रमेश को 2 किलो राइस और 1 किलो सुगर दिया, टोटल 180 रूपीस उधार में"
 REPAYMENT = "Ramesh ne 100 rupaye cash diye."
+FOLLOW_UP = "Usne abhi 100 rupaye diye."
 
 
 def wav(seconds=1, amplitude=4096):
@@ -45,6 +49,133 @@ class ParserTest(TestCase):
             for name, unit, price in (("Rice", "kg", "60"), ("Sugar", "kg", "60"), ("Assam Tea", "pack", "110"))
         ]
         self.customers = [Customer(id=uuid4(), name="Ramesh")]
+
+    def test_query_grammar_in_three_languages(self):
+        for text, kind, name in (
+            ("How much rice is left?", "stock", ["rice"]),
+            ("How much sugar do I have?", "stock", ["sugar"]),
+            ("Kitna chawal bacha hai?", "stock", ["chawal"]),
+            ("कितनी चीनी बची है?", "stock", ["चीनी"]),
+            ("कितने चीनी बची हुई हैं", "stock", ["चीनी"]),
+            ("कितना चावल बचा हुआ है?", "stock", ["चावल"]),
+            ("How much does Ramesh owe?", "balance", ["ramesh"]),
+            ("Ramesh ka kitna udhaar baaki hai?", "balance", ["ramesh"]),
+            ("रमेश का कितना उधार बाकी है?", "balance", ["रमेश"]),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(parse_query(text), (kind, name))
+
+    def test_queries_reject_unsupported_scope_and_cannot_be_parsed_as_sales(self):
+        for transcript in (
+            "How much profit did I earn?", "How much rice and sugar is left?",
+            "How much rice was left yesterday?", "How much does Ramesh owe from last week?",
+            "How much rice is left how much sugar do I have?", "Show 2 kg of rice in stock",
+            "2 kg rice stock", "कितना 2 किलो चावल और चीनी बचा है",
+            "कितनी चीनी और चावल बची हुई हैं?",
+        ):
+            with self.subTest(transcript=transcript):
+                with self.assertRaises(BusinessError) as unsupported:
+                    parse_query(transcript)
+                self.assertEqual(unsupported.exception.code, "unsupported_voice_query")
+                with self.assertRaises(BusinessError) as blocked:
+                    parse(transcript, self.products, self.customers)
+                self.assertEqual(blocked.exception.code, "voice_question_requires_query")
+        with self.assertRaises(BusinessError):
+            parse_query(SALE)
+        self.assertEqual(parse(SALE, self.products, self.customers)[0].type, "sale")
+        with self.assertRaises(BusinessError) as ambiguous:
+            parse("2 kg rice in cash?", self.products, self.customers)
+        self.assertEqual(ambiguous.exception.code, "voice_question_requires_query")
+
+    def test_exact_name_and_alias_take_precedence_over_nearby_records(self):
+        similar_product = Product(id=uuid4(), name="Rices", unit="kg", selling_price=Decimal("70"))
+        similar_customer = Customer(id=uuid4(), name="Rames")
+        draft, context = parse("Sold 2 kg of chawal to Ramesh for 120 rupees on credit.",
+                               [similar_product, *self.products], [similar_customer, *self.customers])
+        self.assertEqual((draft.items[0].product_id, draft.customer_id), (self.products[0].id, self.customers[0].id))
+        self.assertEqual(context.issues, [])
+
+    def test_minor_spelling_edits_across_existing_multilingual_aliases(self):
+        meera = Customer(id=uuid4(), name="Meera Joshi")
+        for product, customer, expected_customer in (
+            ("rcie", "Rames", self.customers[0]),
+            ("ricce", "Rmaesh", self.customers[0]),
+            ("chwal", "Meera Josh", meera),
+            ("चावळ", "नमेश", self.customers[0]),
+        ):
+            with self.subTest(product=product, customer=customer):
+                draft, context = parse(f"Sold 2 kg of {product} to {customer} for 120 rupees on credit.",
+                                       self.products, [*self.customers, meera])
+                self.assertIsNone(draft.items[0].product_id)
+                self.assertIsNone(draft.customer_id)
+                self.assertEqual((draft.items[0].quantity, draft.amount, draft.payment_method), (Decimal(2), Decimal(120), "credit"))
+                self.assertEqual({issue.field: [choice.id for choice in issue.candidates] for issue in context.issues},
+                                 {"customer_id": [expected_customer.id], "items.0.product_id": [self.products[0].id]})
+        draft, context = parse("Sold rcie for 120 rupees in cash.", self.products, self.customers)
+        self.assertIsNone(draft.items[0].unit)
+        self.assertEqual(context.issues[0].candidates[0].name, "Rice")
+
+    def test_similar_names_rank_by_distance_then_name_and_id_with_a_cap(self):
+        records = [Customer(id=UUID(int=i + 1), name=name) for i, name in enumerate(
+            ("Aamesh", "Ramesh", "Ramesh", "Bamesh", "Camesh", "Damesh", "Eamesh", "Zbmesh"),
+        )]
+        mixed = records[::-1]
+        result = suggestions([["zamesh"]], mixed, {})
+        self.assertEqual([row.name for row in result], ["Aamesh", "Bamesh", "Camesh", "Damesh", "Eamesh"])
+        tied = suggestions([["ramesi"]], [records[2], records[1]], {})
+        self.assertEqual([row.id.int for row in tied], [2, 3])
+        shorter = Product(id=uuid4(), name="Rice Bags", unit="kg", selling_price=Decimal("65"))
+        farther = Product(id=uuid4(), name="Rice Bangs", unit="kg", selling_price=Decimal("60"))
+        result = suggestions([["rcie", "bags"]], [farther, shorter], {})
+        self.assertEqual(result, [shorter, farther])
+
+    def test_short_meaningless_and_distant_mentions_have_no_suggestions(self):
+        for name in ("r", "ric", "0000", "iiii", "qzxw", "the wrong item with way too many words"):
+            with self.subTest(name=name):
+                self.assertEqual(suggestions([tokens(name)], self.products, {}), [])
+        draft, context = parse("Sold 2 kg of ric to zzzo for total 120 or 150 rupees on credit.", self.products, self.customers)
+        self.assertIsNone(draft.amount)
+        self.assertFalse(any(issue.candidates for issue in context.issues))
+
+    def test_exact_alias_collision_does_not_include_fuzzy_options(self):
+        exact = Product(id=uuid4(), name="चावल", unit="kg", selling_price=Decimal("50"))
+        fuzzy = Product(id=uuid4(), name="चावळ", unit="kg", selling_price=Decimal("50"))
+        draft, context = parse("Sold 2 kg of चावल in cash.", [fuzzy, exact, *self.products], self.customers)
+        self.assertIsNone(draft.items[0].product_id)
+        self.assertEqual([candidate.id for candidate in context.issues[0].candidates], [self.products[0].id, exact.id])
+
+    def test_contextual_repayment_in_three_languages(self):
+        for transcript, payment in (
+            ("He just paid 100 rupees.", None),
+            ("उसने अभी १०० रुपये दिए।", None),
+            (FOLLOW_UP, None),
+            ("She just repaid one hundred rupees by UPI.", "upi"),
+            ("उसने अभी सौ रुपये नकद दिए।", "cash"),
+            ("Usne abhi 100 rupaye cash diye.", "cash"),
+        ):
+            with self.subTest(transcript=transcript):
+                customer_id = self.customers[0].id
+                draft, context = parse_repayment_follow_up(transcript, customer_id)
+                self.assertEqual((draft.type, draft.customer_id, draft.amount, draft.payment_method),
+                                 ("repayment", customer_id, Decimal("100"), payment))
+                self.assertEqual([issue.field for issue in context.issues], [] if payment else ["payment_method"])
+
+    def test_contextual_repayment_rejects_names_and_unclear_intents(self):
+        for transcript in ("Meera Joshi paid 100 rupees", "He paid 100 rupees to Meera", "He paid विक्रम 100 rupees",
+                           "He paid 100 rupees 李", "He paid - 100 rupees", "He did not pay 100 rupees", "He paid 100 rupees?",
+                           "yes or no", "He sold 2 kg of rice", "He paid 100 rupees and bought tea"):
+            with self.subTest(transcript=transcript), self.assertRaisesRegex(BusinessError, "selected customer"):
+                parse_repayment_follow_up(transcript, self.customers[0].id)
+
+    def test_contextual_repayment_leaves_ambiguous_fields_unset(self):
+        for transcript in ("He paid 100 or 150 rupees by cash or UPI.",
+                           "He paid 100 rupees or 150 rupees.", "उसने १०० या १५० रुपये दिए।",
+                           "Usne abhi 100 150 rupaye diye.", "He paid -100 rupees.", "He paid."):
+            with self.subTest(transcript=transcript):
+                draft, context = parse_repayment_follow_up(transcript, self.customers[0].id)
+                self.assertIsNone(draft.amount)
+                self.assertIsNone(draft.payment_method)
+                self.assertEqual([issue.field for issue in context.issues], ["amount", "payment_method"])
 
     def test_anchored_totals_and_joined_words(self):
         for command in (
@@ -282,13 +413,356 @@ class VoiceDraftTest(TestCase):
     counts = test_phase2.PhaseTwoTest.counts
     ledger = test_phase2.PhaseTwoTest.ledger
     product = test_phase2.PhaseTwoTest.product
+    parallel_confirm = test_phase2.PhaseTwoTest.parallel_confirm
+    reverse = test_phase2.PhaseTwoTest.reverse
+    post = test_phase2.PhaseTwoTest.post
+    draft = test_phase2.PhaseTwoTest.draft
 
     def voice(self, transcript=SALE):
         return self.response("POST", "/voice/parse", 201, {"transcript": transcript})
 
+    def query(self, transcript, expected=200, **options):
+        return self.response("POST", "/voice/query", expected, {"transcript": transcript, **options})
+
+    def write_counts(self):
+        with Session(self.db) as session:
+            count = session.scalar(select(func.count()).select_from(Draft))
+        return self.counts() + (count,)
+
+    def test_queries_return_exact_alias_values_and_zero_without_writes_or_cookies(self):
+        before = self.write_counts()
+        rice = {"status": "answered", "kind": "stock", "entity": {"id": test_phase2.RICE, "name": "Rice"},
+                "quantity": "25.000", "unit": "kg"}
+        self.assertEqual(self.query("How much rice is left?"), rice)
+        self.assertEqual(self.query("Kitna chawal bacha hai?"), rice)
+        sugar = self.query("कितनी चीनी बची है?")
+        self.assertEqual((sugar["entity"]["id"], sugar["quantity"], sugar["unit"]), (test_phase2.SUGAR, "15.000", "kg"))
+        self.assertEqual(self.query("कितने चीनी बची हुई हैं"), sugar)
+        self.assertEqual(self.query("How much sugar do I have?"), sugar)
+        for text in ("How much does Ramesh owe?", "Ramesh ka kitna udhaar baaki hai?", "रमेश का कितना उधार बाकी है?"):
+            self.assertEqual(self.query(text), {"status": "answered", "kind": "balance",
+                "entity": {"id": test_phase2.RAMESH, "name": "Ramesh"}, "balance": "0.00"})
+        self.assertEqual(self.write_counts(), before)
+        self.assertFalse(self.client.cookies)
+        with Session(self.db) as session, session.begin():
+            shop = session.get(Product, test_phase2.RICE).shop_id
+            session.add(Product(shop_id=shop, name="Ginger", normalized_name="ginger", category="Produce",
+                                unit="g", selling_price=Decimal("1.00")))
+        before = self.write_counts()
+        empty = self.query("How much ginger is left?")
+        self.assertEqual((empty["quantity"], empty["unit"]), ("0.000", "g"))
+        self.assertEqual(self.write_counts(), before)
+
+    def test_query_candidates_are_explicit_fuzzy_and_alias_collisions(self):
+        with Session(self.db) as session, session.begin():
+            rice = session.get(Product, test_phase2.RICE)
+            collision = Product(id=uuid4(), shop_id=rice.shop_id, name="चावल", normalized_name="चावल",
+                                category="Staples", unit="g", selling_price=Decimal("1.00"))
+            session.add(collision)
+            collision_id = str(collision.id)
+        before = self.write_counts()
+        question = "Kitna chawal bacha hai?"
+        ambiguous = self.query("कितना चावल बचा है?")
+        self.assertEqual(ambiguous["status"], "clarification")
+        self.assertEqual({item["id"] for item in ambiguous["issue"]["candidates"]}, {test_phase2.RICE, collision_id})
+        selected = self.query("कितना चावल बचा है?", candidate_id=collision_id)
+        self.assertEqual((selected["entity"]["id"], selected["quantity"], selected["unit"]), (collision_id, "0.000", "g"))
+        self.assertEqual(self.query(question)["entity"]["id"], test_phase2.RICE)
+        for text, expected_id in (("How much rcie is left?", test_phase2.RICE),
+                                  ("How much does Rmaesh owe?", test_phase2.RAMESH)):
+            candidates = self.query(text)
+            self.assertEqual(candidates["status"], "clarification")
+            self.assertEqual([row["id"] for row in candidates["issue"]["candidates"]], [expected_id])
+            self.assertEqual(self.query(text, candidate_id=expected_id)["entity"]["id"], expected_id)
+        self.assertEqual(self.write_counts(), before)
+
+    def test_unknown_archived_and_cross_shop_query_candidates_are_rejected(self):
+        with Session(self.db) as session, session.begin():
+            own = session.get(Customer, test_phase2.RAMESH)
+            other = Shop(id=uuid4(), name="Other shop")
+            session.add(other)
+            session.flush()
+            elsewhere = Customer(id=uuid4(), name="Rmaesh", normalized_name="rmaesh", shop_id=other.id)
+            private = Product(id=uuid4(), name="Rcie", normalized_name="rcie", shop_id=other.id,
+                              category="Staples", unit="kg", selling_price=Decimal("2.00"))
+            session.add_all([elsewhere, private, Customer(name="Mira", normalized_name="mira",
+                                                          shop_id=own.shop_id, active=False)])
+            elsewhere_id, private_id = str(elsewhere.id), str(private.id)
+        baseline = self.write_counts()
+        for text, excluded in (("How much does Rmaesh owe?", elsewhere_id), ("How much rcie is left?", private_id)):
+            offer = self.query(text)
+            self.assertEqual(offer["status"], "clarification")
+            self.assertNotIn(excluded, [x["id"] for x in offer["issue"]["candidates"]])
+            self.assertEqual(self.query(text, 409, candidate_id=excluded)["error"]["code"], "candidate_unavailable")
+        self.query("How much does Mira owe?", 404)
+        self.query("How much unicorn dust is left?", 404)
+        self.response("PATCH", f"/products/{test_phase2.RICE}", data={"active": False})
+        self.response("PATCH", f"/customers/{test_phase2.RAMESH}", data={"active": False})
+        self.query("How much rice is left?", 404)
+        self.query("How much does Ramesh owe?", 404)
+        self.query("How much rcie is left?", 409, candidate_id=test_phase2.RICE)
+        self.query("How much does Rmaesh owe?", 409, candidate_id=test_phase2.RAMESH)
+        self.assertEqual(self.write_counts(), baseline)
+
+    def test_queries_are_read_only_and_both_routes_reject_mixed_intent(self):
+        before = self.write_counts()
+        seen = []
+
+        def inspect(connection, cursor, statement, params, context, many):
+            if statement.startswith("SELECT") and "FROM products" in statement and not seen:
+                cursor.execute("SHOW transaction_read_only")
+                seen.append(cursor.fetchone()[0])
+
+        event.listen(self.db, "before_cursor_execute", inspect)
+        try:
+            self.query("How much rice is left?")
+        finally:
+            event.remove(self.db, "before_cursor_execute", inspect)
+        self.assertEqual(seen, ["on"])
+        mixed = "How much 2 kg of rice is left after I sold it?"
+        self.query(mixed, 422)
+        self.assertEqual(self.response("POST", "/voice/parse", 422, {"transcript": mixed})["error"]["code"],
+                         "voice_question_requires_query")
+        self.assertEqual(self.query(SALE, 422)["error"]["code"], "unsupported_voice_query")
+        self.assertEqual(self.write_counts(), before)
+        source = self.voice()
+        self.confirm(source)
+        before = self.write_counts()
+        self.follow_up(source, "How much does Ramesh owe?", 422)
+        self.assertEqual(self.write_counts(), before)
+        self.assertEqual(self.follow_up(source)["payload"]["customer_id"], test_phase2.RAMESH)
+
+    def test_queries_read_fresh_values_after_posting_and_reversals(self):
+        def expect(quantity, balance):
+            before = self.write_counts()
+            self.assertEqual(self.query("How much rice is left?")["quantity"], quantity)
+            self.assertEqual(self.query("How much does Ramesh owe?")["balance"], balance)
+            self.assertEqual(self.write_counts(), before)
+
+        expect("25.000", "0.00")
+        sale = self.post("sale", payment_method="credit", customer_id=test_phase2.RAMESH,
+                         items=[test_phase2.line(quantity="0.500")])
+        expect("24.500", "30.00")
+        purchase = self.post("purchase", items=[test_phase2.line(quantity="0.125", price="40")])
+        expect("24.625", "30.00")
+        repayment = self.post("repayment", payment_method="cash", customer_id=test_phase2.RAMESH, amount="12.34")
+        expect("24.625", "17.66")
+        self.reverse(purchase)
+        expect("24.500", "17.66")
+        self.reverse(repayment)
+        expect("24.500", "30.00")
+        self.reverse(sale)
+        expect("25.000", "0.00")
+
     def correct(self, draft, field, transcript, expected=200):
         return self.response("POST", f"/drafts/{draft['draft_id']}/correct", expected,
                              {"version": draft["version"], "field": field, "transcript": transcript})
+
+    def choose(self, draft, field, candidate_id, expected=200):
+        return self.response("POST", f"/drafts/{draft['draft_id']}/correct", expected,
+                             {"version": draft["version"], "field": field, "candidate_id": candidate_id})
+
+    def test_fuzzy_selection_is_versioned_and_preserves_other_sale_fields(self):
+        baseline = self.counts()
+        draft = self.voice("Sold 2 kg of rcie and 1 kg of sugar to Rames for 180 rupees on credit.")
+        initial = draft["payload"]
+        self.assertIsNone(initial["items"][0]["product_id"])
+        self.assertIsNone(initial["customer_id"])
+        self.assertEqual([issue["candidates"][0]["name"] for issue in draft["voice_context"]["issues"]], ["Ramesh", "Rice"])
+        self.confirm(draft, expected=409)
+        picked = self.choose(draft, "items.0.product_id", test_phase2.RICE)["draft"]
+        self.assertEqual(picked["payload"]["items"][0], initial["items"][0] | {
+            "product_id": test_phase2.RICE, "unit_price": "60.00",
+        })
+        self.assertEqual(picked["payload"]["items"][1], initial["items"][1])
+        self.assertEqual(picked["payload"]["amount"], "180.00")
+        self.assertFalse(picked["can_confirm"])
+        self.choose(draft, "customer_id", test_phase2.RAMESH, 409)
+        ready = self.choose(picked, "customer_id", test_phase2.RAMESH)["draft"]
+        self.assertEqual(ready["payload"], picked["payload"] | {"customer_id": test_phase2.RAMESH})
+        self.assertEqual(ready["correction_counts"], {})
+        self.assertTrue(ready["can_confirm"])
+        self.assertEqual(self.counts(), baseline)
+        self.response("POST", f"/drafts/{ready['draft_id']}/cancel")
+        self.confirm(ready, expected=409)
+        self.assertEqual(self.counts(), baseline)
+
+    def test_suggestions_and_selection_exclude_archived_and_other_shop_records(self):
+        with Session(self.db) as session, session.begin():
+            seed = session.get(Customer, test_phase2.RAMESH)
+            other = Shop(id=uuid4(), name="Other shop")
+            session.add(other)
+            session.flush()
+            hidden_customer = Customer(id=uuid4(), shop_id=other.id, name="Rames", normalized_name="rames")
+            hidden_product = Product(id=uuid4(), shop_id=other.id, name="Rcie", normalized_name="rcie",
+                                     unit="kg", category="Staples", selling_price=Decimal(60))
+            session.add_all([
+                hidden_customer, hidden_product,
+                Customer(shop_id=seed.shop_id, name="Rames", normalized_name="rames", active=False),
+                Product(shop_id=seed.shop_id, name="Rcie", normalized_name="rcie", unit="kg",
+                        category="Staples", selling_price=Decimal(60), active=False),
+            ])
+            outside_customer, outside_product = str(hidden_customer.id), str(hidden_product.id)
+        baseline = self.counts()
+        draft = self.voice("Sold 2 kg of rcie to Rames for 120 rupees on credit.")
+        self.assertEqual({issue["field"]: [x["id"] for x in issue["candidates"]] for issue in draft["voice_context"]["issues"]},
+                         {"customer_id": [test_phase2.RAMESH], "items.0.product_id": [test_phase2.RICE]})
+        self.assertEqual(self.choose(draft, "customer_id", outside_customer, 409)["error"]["code"], "candidate_unavailable")
+        self.assertEqual(self.choose(draft, "items.0.product_id", outside_product, 409)["error"]["code"], "candidate_unavailable")
+        self.response("PATCH", f"/customers/{test_phase2.RAMESH}", data={"active": False})
+        self.response("PATCH", f"/products/{test_phase2.RICE}", data={"active": False})
+        self.choose(draft, "customer_id", test_phase2.RAMESH, 409)
+        self.choose(draft, "items.0.product_id", test_phase2.RICE, 409)
+        self.assertEqual(self.response("GET", f"/drafts/{draft['draft_id']}"), draft)
+        self.assertEqual(self.counts(), baseline)
+
+    def test_fuzzy_correction_keeps_selection_and_manual_fallback_after_two_failures(self):
+        draft = self.voice("Sold 2 kg of mystery to Mystery for 120 rupees on credit.")
+        baseline = self.counts()
+        first = self.correct(draft, "items.0.product_id", "rcie")
+        self.assertFalse(first["applied"])
+        self.assertEqual(first["draft"]["payload"], draft["payload"])
+        self.assertEqual(first["draft"]["correction_counts"], {"items.0.product_id": 1})
+        second = self.correct(first["draft"], "items.0.product_id", "ricce")["draft"]
+        self.assertEqual(second["correction_counts"], {"items.0.product_id": 2})
+        self.correct(second, "items.0.product_id", "rice", 409)
+        self.correct(second, "items.00.product_id", "rice", 422)
+        picked = self.choose(second, "items.0.product_id", test_phase2.RICE)["draft"]
+        self.assertEqual(picked["correction_counts"], second["correction_counts"])
+        fixed = self.response("PATCH", f"/drafts/{picked['draft_id']}", data={
+            "version": picked["version"], "customer_id": test_phase2.RAMESH,
+        })
+        self.assertTrue(fixed["can_confirm"])
+        self.assertEqual(fixed["payload"]["amount"], "120.00")
+        self.assertEqual(self.counts(), baseline)
+
+    def test_contextual_customer_is_never_replaced_by_fuzzy_correction(self):
+        source = self.voice()
+        self.confirm(source)
+        baseline = self.counts()
+        self.follow_up(source, "Mera Joshi paid 100 rupees.", 422)
+        draft = self.follow_up(source, "He paid 100 rupees in cash.")
+        self.assertEqual(draft["payload"]["customer_id"], test_phase2.RAMESH)
+        self.assertTrue(draft["can_confirm"])
+        corrected = self.correct(draft, "customer_id", "Mera Joshi")
+        self.assertFalse(corrected["applied"])
+        self.assertEqual(corrected["draft"]["payload"]["customer_id"], test_phase2.RAMESH)
+        self.assertEqual(corrected["draft"]["voice_context"]["issues"][0]["candidates"][0]["name"], "Meera Joshi")
+        self.assertFalse(corrected["draft"]["can_confirm"])
+        self.assertEqual(self.counts(), baseline)
+
+    def follow_up(self, source, transcript=FOLLOW_UP, expected=201):
+        return self.response("POST", "/voice/parse", expected,
+                             {"transcript": transcript, "source_draft_id": source["draft_id"]})
+
+    def test_contextual_repayment_requires_review_and_posts_once(self):
+        source = self.voice()
+        self.confirm(source)
+        before = self.counts()
+        self.assertEqual(self.response("GET", f"/voice/repayment-context/{source['draft_id']}")["customer_name"], "Ramesh")
+        draft = self.follow_up(source)
+        self.assertEqual((draft["payload"]["customer_id"], draft["payload"]["amount"]), (test_phase2.RAMESH, "100.00"))
+        self.assertFalse(draft["can_confirm"])
+        self.confirm(draft, expected=409)
+        for attempts in (1, 2):
+            rejected = self.correct(draft, "payment_method", "cash or UPI")
+            self.assertFalse(rejected["applied"])
+            self.assertEqual(rejected["draft"]["payload"], draft["payload"])
+            draft = rejected["draft"]
+            self.assertEqual(draft["correction_counts"]["payment_method"], attempts)
+        self.correct(draft, "payment_method", "cash", 409)
+        ready = self.response("PATCH", f"/drafts/{draft['draft_id']}", data={
+            "version": draft["version"], "payment_method": "cash",
+        })
+        self.confirm(draft, expected=409)
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(self.ledger()["balance"], "180.00")
+        posted = self.confirm(ready, "follow-up-lost-response")
+        self.assertEqual(self.confirm(ready, "follow-up-lost-response"), posted)
+        self.confirm(ready, expected=409)
+        self.assertEqual(posted["stock_updates"], [])
+        self.assertEqual(posted["balance"], "80.00")
+        self.assertEqual(self.ledger()["balance"], "80.00")
+        self.assertEqual(self.counts(), (before[0] + 1, before[1], before[2], before[3] + 1))
+        self.assertEqual(self.product()["stock_qty"], "23.000")
+        self.assertEqual(self.product(test_phase2.SUGAR)["stock_qty"], "14.000")
+
+    def test_contextual_repayment_rejects_ineligible_and_unscoped_sources(self):
+        source = self.voice()
+        self.follow_up(source, expected=404)
+        self.response("POST", f"/drafts/{source['draft_id']}/cancel")
+        self.follow_up(source, expected=404)
+        self.follow_up({"draft_id": str(uuid4())}, expected=404)
+        self.response("POST", "/voice/parse", 422, {"transcript": FOLLOW_UP})
+        cash = self.voice("Sold 1 kg of rice for 60 rupees in cash.")
+        self.confirm(cash)
+        self.follow_up(cash, expected=404)
+        manual = self.response("POST", "/drafts", 201, {
+            "type": "sale", "payment_method": "credit", "customer_id": test_phase2.RAMESH, "items": [test_phase2.line()],
+        })
+        self.confirm(manual)
+        self.follow_up(manual, expected=404)
+        source = self.voice()
+        sale = self.confirm(source)
+        path = f"/api/v1/voice/repayment-context/{source['draft_id']}"
+        with TestClient(app) as other:
+            self.assertEqual(other.get(path).status_code, 404)
+            other.post("/api/v1/drafts", json={"type": "expense"}).raise_for_status()
+            self.assertEqual(other.get(path).status_code, 404)
+            self.assertEqual(other.post("/api/v1/voice/parse", json={
+                "transcript": FOLLOW_UP, "source_draft_id": source["draft_id"],
+            }).status_code, 404)
+        with Session(self.db) as session:
+            count = session.scalar(select(func.count()).select_from(Draft))
+        before = self.counts()
+        self.follow_up(source, "Meera Joshi paid 100 rupees.", 422)
+        self.follow_up(source, "He just paid 100 rupees to Meera Joshi.", 422)
+        # Rebind the service's shop only in this test. The cookie and real committed source stay the same.
+        with patch("app.services.voice.DEMO_SHOP_ID", uuid4()):
+            self.follow_up(source, expected=404)
+        self.response("PATCH", f"/customers/{test_phase2.RAMESH}", data={"active": False})
+        self.follow_up(source, expected=404)
+        self.response("PATCH", f"/customers/{test_phase2.RAMESH}", data={"active": True})
+        self.assertEqual(self.counts(), before)
+        with Session(self.db) as session:
+            self.assertEqual(session.scalar(select(func.count()).select_from(Draft)), count)
+        self.reverse(sale)
+        before = self.counts()
+        self.follow_up(source, expected=404)
+        self.response("GET", path.removeprefix("/api/v1"), 404)
+        self.assertEqual(self.counts(), before)
+
+    def test_contextual_repayment_expires_at_thirty_minutes_from_posting(self):
+        source = self.voice()
+        posted = self.confirm(source)
+        path = f"/voice/repayment-context/{source['draft_id']}"
+        with Session(self.db) as session:
+            when = session.get(Transaction, UUID(posted["transaction_id"])).created_at
+        boundary = when + timedelta(minutes=30)
+        with patch("app.services.voice.datetime") as clock:
+            clock.now.return_value = boundary - timedelta(microseconds=1)
+            self.assertEqual(datetime.fromisoformat(self.response("GET", path)["expires_at"]), boundary)
+            self.follow_up(source)
+            clock.now.return_value = boundary
+            self.assertEqual(self.response("GET", path, 409)["error"]["code"], "repayment_context_expired")
+            self.assertEqual(self.follow_up(source, expected=409)["error"]["code"], "repayment_context_expired")
+
+    def test_contextual_repayment_cancel_and_concurrent_overpayment(self):
+        source = self.voice()
+        self.confirm(source)
+        before = self.counts()
+        cancelled = self.follow_up(source, "He paid 100 rupees in cash.")
+        self.response("POST", f"/drafts/{cancelled['draft_id']}/cancel")
+        self.confirm(cancelled, expected=409)
+        one = self.follow_up(source, "He paid 100 rupees in cash.")
+        two = self.follow_up(source, "Usne abhi 100 rupaye UPI se diye.")
+        self.assertTrue(one["can_confirm"] and two["can_confirm"])
+        self.assertEqual(self.counts(), before)
+        outcomes = sorted(self.parallel_confirm((one, "context-one"), (two, "context-two")))
+        self.assertEqual([status for status, _ in outcomes], [200, 409])
+        self.assertEqual(outcomes[1][1]["error"]["code"], "overpayment")
+        self.assertEqual(self.ledger()["balance"], "80.00")
+        self.assertEqual(self.counts(), (before[0] + 1, before[1], before[2], before[3] + 1))
 
     def test_bad_text_cannot_create_or_change_a_draft(self):
         baseline = self.counts()

@@ -50,7 +50,7 @@ def read_shop(session: Session) -> ShopRead | None:
 
 
 def list_products(
-    session: Session, search: str, category: str | None, limit: int, offset: int
+    session: Session, search: str, category: str | None, limit: int, offset: int, low_stock: bool = False,
 ) -> Page[ProductRead]:
     query = select(Product).where(Product.shop_id == DEMO_SHOP_ID, Product.active)
     term = normalize_search(search)
@@ -58,7 +58,15 @@ def list_products(
         query = query.where(Product.normalized_name.contains(term, autoescape=True))
     if category is not None:
         query = query.where(Product.category == category)
+    if low_stock:
+        query = query.where(Product.low_stock)
     return read_page(session, query.order_by(Product.normalized_name, Product.id), ProductRead, limit, offset)
+
+
+def low_stock_count(session: Session) -> int:
+    return session.scalar(select(func.count()).select_from(Product).where(
+        Product.shop_id == DEMO_SHOP_ID, Product.low_stock,
+    )) or 0
 
 
 def read_product(session: Session, product_id: UUID) -> ProductRead | None:

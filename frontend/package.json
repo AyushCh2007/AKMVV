@@ -8,6 +8,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint src vite.config.ts",
     "test:smoke": "node --test tests/dashboard.test.mjs",
+    "test:ui": "node --test tests/responsive.test.mjs",
     "test:docs": "node --test tests/swagger.test.mjs",
     "test:phase3": "node --test tests/phase3.test.mjs",
     "test:voice": "node --test tests/voice.test.mjs",

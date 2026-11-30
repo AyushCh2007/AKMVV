@@ -5,7 +5,7 @@ Base /api/v1, JSON UTF-8, same-origin. Server selects demo shop. Session opaque 
 |---|---|---|
 | GET | /health/live, /health/ready, /health/speech | service checks |
 | GET/PATCH | /shop | demo profile |
-| GET/POST | /products | list/search, create with initial stock and Idempotency-Key |
+| GET/POST | /products | list/search with optional low-stock filter, create with initial stock and Idempotency-Key |
 | GET/PATCH | /products/{id} | detail/edit metadata, not stock overwrite |
 | GET | /products/{id}/stock-movements | paginated audit trail, newest first |
 | POST | /products/{id}/adjustments | reviewed audited stock adjustment, idempotency |
@@ -18,6 +18,7 @@ Base /api/v1, JSON UTF-8, same-origin. Server selects demo shop. Session opaque 
 | GET | /dashboard?from=&to= | sales, expenses, COGS, estimated profit, dues, series, recent |
 | GET | /voice/config | model availability, upload limits and quality thresholds |
 | POST | /voice/transcribe | multipart audio and language, returns recognized text |
+| GET | /voice/repayment-context/{draft_id} | session-scoped eligibility and customer label for a recent voice credit-sale receipt |
 | POST | /voice/parse | reviewed transcript, creates a pending draft |
 | POST | /drafts | manual draft |
 | GET/PATCH | /drafts/{id} | retrieve/edit with expected version |
@@ -26,8 +27,8 @@ Base /api/v1, JSON UTF-8, same-origin. Server selects demo shop. Session opaque 
 | POST | /drafts/{id}/cancel | discard pending draft |
 | POST | /demo/reset | deferred until essential P0 is stable, local-only with explicit confirmation |
 | GET/POST/PATCH | /suppliers (P1) | supplier management |
-| GET | /reports/transactions.csv (P1) | filtered CSV, escape spreadsheet formula injection |
-| POST | /voice/query (P1) | read-only structured business answer |
+| GET | /reports/transactions.csv | filtered CSV download, up to 10,000 transaction rows |
+| POST | /voice/query | read-only current stock or outstanding customer balance |
 
 ## Example draft (illustrative IDs)
 ```json
@@ -53,6 +54,9 @@ The implemented GET routes are shop profile, product and customer list/detail, p
 - `POST /products` accepts `name`, `category`, `unit`, `selling_price`, optional `cost_price`, and optional `initial_stock` (defaults to zero). Creation records an opening adjustment, including a zero opening count. `PATCH /products/{id}` edits metadata or archives via `active=false`. The inventory unit can change until the first nonzero movement. Use `POST /products/{id}/adjustments` with `confirmed`, nonzero signed `quantity_delta` in the inventory unit, a nonblank `reason` and optional `business_date`. `POST /customers` and `PATCH /customers/{id}` manage customer metadata and archival. Historical transaction names and prices are snapshotted. An archived customer can settle existing dues.
 - `POST /drafts` accepts the example above or a partial payload with a transaction type. It returns the calculated total, missing fields, warnings and reviewability. The server maintains the draft session cookie. Use the same browser or HTTP cookie jar for `GET /drafts/{id}`, `PATCH /drafts/{id}` (expected `version` plus edited fields), and `POST /drafts/{id}/cancel`. Confirm only the current review through `POST /drafts/{id}/confirm` with `confirmed: true`, the expected version, and `Idempotency-Key`. Unspecified business dates default to the shop's current Asia/Kolkata date. Item `unit` defaults to the product unit. When supplied, item prices apply per submitted unit. The API supports g/kg and ml/L conversion to three-decimal inventory quantities.
 - `GET /transactions` accepts `type`, `status`, inclusive `from` and `to` dates, `search`, `limit` and `offset`. It includes the original and compensating records. `GET /transactions/{id}` exposes the captured line items and customer name, reversal links and reason, per-sale COGS and gross profit when known, and actual cash/UPI receipts recorded by the original entry. Compensating records have zero receipts. `POST /transactions/{id}/reverse` requires an explicit confirmation and reason.
+- `GET /reports/transactions.csv` applies the same shop scope, `type`, `status`, inclusive business dates and `search` as History, with no pagination. Rows sort by business date, recorded time and reference, all descending. The filename is `akmvv-transactions-YYYY-MM-DD.csv` using the current Asia/Kolkata date. The attachment uses UTF-8 with BOM, CRLF line endings, `text/csv; charset=utf-8` and `Cache-Control: no-store`. Empty results contain just the header. Invalid filters return 422. More than 10,000 matches return 422 with `export_too_large` and advice to narrow the filters.
+- Columns in order are `transaction_id,business_date,recorded_at_ist,type,customer_name,supplier_name,payment_method,amount_inr,status,reversal_of,category,description,reversal_reason`. Time is ISO 8601 with the Kolkata offset and INR has two decimal places. Empty optional values are blank. Each stored transaction has one row. An original marked `reversed` and its posted compensation each retain the recorded amount, with `reversal_of` identifying compensation. For accounting totals, use the transaction type and reversal fields. The report does not flatten item rows or export keys and session metadata.
+- Export runs inside a PostgreSQL read-only transaction. For untrusted text, a leading spreadsheet formula character, tab, CR or LF triggers an apostrophe prefix. Detection also looks past whitespace and control characters and recognizes compatibility-width signs. Standard CSV quoting preserves commas, double quotes, Unicode and embedded line breaks.
 - Product creation, adjustments, draft confirmation and reversal require a 1–128 character printable ASCII `Idempotency-Key` without spaces. Keep the same cookie, draft version and key for an uncertain confirmation. Equivalent requests return the original receipt. A reused key with a different request returns `409 idempotency_conflict`. Mutation requests carrying a different browser Origin receive `403`.
 - Swagger, ReDoc, OpenAPI and the Swagger OAuth redirect are served at `/api/v1/docs`, `/api/v1/redoc`, `/api/v1/openapi.json` and `/api/v1/docs/oauth2-redirect`. Documentation bundles are served locally.
 
@@ -70,3 +74,27 @@ The implemented GET routes are shop profile, product and customer list/detail, p
 - `POST /drafts/{id}/correct` takes `{"field":"items.0.quantity","transcript":"3 kilo","version":1}`. Target fields are `customer_id`, `amount`, `payment_method` and each item's `product_id`, `quantity`, `unit` or `unit_price`. Response fields are `draft`, `applied` and `message`. Both applied and unsuccessful recognized answers advance the version. Two failed answers per field lead to `409 correction_limit` on subsequent attempts. Manual PATCH remains available. An edit to a computed draft must undergo review again.
 - All voice writes before confirmation are scoped pending-draft changes. The shared confirmation endpoint requires the latest version, strict JSON `confirmed: true` and the original idempotency key on retries. The voice UI uses click, tap or keyboard activation of the explicit **Confirm and save** control. Transcribed words cannot trigger it. A draft with unresolved fields or a conflicting quoted total cannot commit.
 - Decoded silence or near-silence and unusable recognition output return `422 poor_audio`. Empty output, dominant unsupported scripts and obvious repetition count toward recording retries. `/voice/parse` and `/drafts/{id}/correct` independently reject unusable submitted text with `422 invalid_transcript` before changing any draft or field-attempt counter. Short names, numbers and single-word corrections are eligible.
+
+## Phase 6.1 contextual repayment
+
+- `GET /voice/repayment-context/{draft_id}` returns `source_draft_id`, the current `customer_name` and `expires_at` in UTC. The source must be a committed voice draft linked to an original, posted credit sale for an active customer in the same server-selected shop and draft session. Eligibility ends 30 minutes after the linked transaction was posted. An unavailable or ineligible source returns 404. An otherwise eligible source at or beyond the time limit returns `409 repayment_context_expired`.
+- `POST /voice/parse` accepts optional `source_draft_id` alongside `transcript`. With a source, the server repeats the eligibility check and derives customer identity from the linked sale. The accepted contextual forms are short pronoun-based repayments such as “He just paid 100 rupees”, “उसने अभी 100 रुपये दिए” and “Usne abhi 100 rupaye diye”. Named customers, conflicting commands and unsupported phrases in this mode return `422 invalid_repayment_follow_up`. Omit the source for existing standalone commands.
+- A contextual repayment is an ordinary editable draft. Missing or ambiguous amounts and payment methods require clarification. All writes use the existing explicit **Confirm and save** control, current draft version and idempotency key.
+
+## Phase 6.2 selectable clarification
+
+- Unambiguous exact names and aliases resolve as before. Exact collisions or plausible spelling differences produce up to five candidate IDs and display names in the existing `voice_context.issues` contract. Approximate matches leave draft values pending merchant selection. Amount, quantity and payment parsing continue to use their existing rules.
+- `POST /drafts/{id}/correct` also accepts `{"field":"items.0.product_id","candidate_id":"<uuid>","version":1}` for a suggestion shown on that field and draft version. Customer selection uses `customer_id`. Selection revalidates the active catalog record and returns the existing correction response. A removed or unoffered suggestion returns `409 candidate_unavailable`. Selections remain available after two failed spoken attempts and do not count as spoken attempts.
+- Receipt-scoped repayment parsing derives its initial customer from the verified sale. Contextual commands continue to reject named customers. Any approximate correction of a customer field requires a separate merchant selection before it can change the draft.
+
+## Phase 6.3 read-only voice queries
+
+- `POST /voice/query` accepts `{"transcript":"How much rice is left?"}` and an optional `candidate_id` on a follow-up request using the same transcript. The route reads one active product’s current stock or one active customer’s current outstanding balance from the server-selected shop.
+- Exact answers return `status: "answered"`, `kind: "stock"` or `"balance"`, and `entity: {id, name}`. Stock answers include `quantity` as a decimal string and the inventory `unit`. Balance answers include `balance` as a decimal string in INR. Zero is a valid answer.
+- An ambiguous or approximate entity returns `status: "clarification"`, the query `kind`, and an `issue` with selectable candidates. The server recalculates the current candidate list before accepting a selection. An unknown entity returns 404. A stale or unoffered choice returns `409 candidate_unavailable`. Unsupported question forms return `422 unsupported_voice_query`.
+- The voice assistant uses **Ask a question** for this route. The transaction parser rejects question-shaped input with `422 voice_question_requires_query`. The query route uses a read-only PostgreSQL transaction and creates no drafts, cookies or accounting records. Receipt-scoped repayment retains its existing parse and confirmation flow.
+
+## Phase 6.4B low-stock alerts
+
+- Product create and patch accept `low_stock_threshold` as a nonnegative decimal string or integer at inventory precision. Send null to disable it. Product reads expose the threshold and `low_stock`. The alert is true for active products with a configured threshold when `stock_qty <= low_stock_threshold`. An allowed unit change clears the previous threshold and requires a separate edit to set one in the new unit.
+- `GET /products?low_stock=true` combines with existing list filters and pagination. `GET /dashboard` includes `low_stock_count` for the active shop’s current inventory, independent of the selected reporting date range. Threshold edits change metadata only.

@@ -77,6 +77,9 @@ export function Home({ shop, openVoice }: { shop?: Shop; openVoice: () => void }
         <Action to="/khata" tone="secondary">Khata</Action>
       </div>
       {data.data && <>
+        <Link href="/inventory?low_stock=true" className="entry-row" aria-label="View low-stock inventory">
+          <span><strong>Low-stock products</strong></span><strong className="text-warning" data-testid="dashboard-low-stock">{data.data.low_stock_count}</strong>
+        </Link>
         <SalesSeries sales={data.data.daily_series} />
         <Link href="/khata" className="outstanding-link"><span>Outstanding dues</span>
           <strong data-testid="dashboard-dues">{money(data.data.outstanding_dues)}</strong></Link>

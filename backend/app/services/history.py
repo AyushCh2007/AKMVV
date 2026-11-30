@@ -1,9 +1,12 @@
+import csv
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
+from io import StringIO
+from unicodedata import category, normalize
 from uuid import UUID
 
-from sqlalchemy import Text, cast, func, or_, select
+from sqlalchemy import Select, Text, cast, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.business_errors import BusinessError, invalid, missing
@@ -13,9 +16,15 @@ from app.schemas.business import ItemRead, Posted, Reverse, TransactionDetail, T
 from app.schemas.catalog import Page
 from app.services.catalog import ZERO_BALANCE, normalize_search, read_page
 from app.services.posting import (
-    PAISE, add_ledger, add_transaction, business_day, confirmed, customer_balance, fingerprint,
-    load_customer, load_products, move_stock, post_result, resulting_stock, start_idempotent_write,
+    KOLKATA, PAISE, add_ledger, add_transaction, business_day, confirmed, customer_balance, fingerprint,
+    load_customer, load_products, move_stock, post_result, recorded_times, resulting_stock, start_idempotent_write,
     weighted_cost,
+)
+
+EXPORT_ROW_LIMIT = 10_000
+EXPORT_COLUMNS = (
+    "transaction_id", "business_date", "recorded_at_ist", "type", "customer_name", "supplier_name",
+    "payment_method", "amount_inr", "status", "reversal_of", "category", "description", "reversal_reason",
 )
 
 
@@ -23,10 +32,9 @@ def scoped_history():
     return select(Transaction).where(Transaction.shop_id == DEMO_SHOP_ID)
 
 
-def list_transactions(
-    session: Session, type_filter: str | None, status: str | None, start: date | None, end: date | None,
-    search: str, limit: int, offset: int,
-) -> Page[TransactionSummary]:
+def filtered_transactions(
+    type_filter: str | None, status: str | None, start: date | None, end: date | None, search: str,
+) -> Select[tuple[Transaction]]:
     if start and end and start > end:
         raise invalid("The end date must be on or after the start date.", "to")
     query = scoped_history()
@@ -48,8 +56,50 @@ def list_transactions(
             func.lower(Transaction.description).contains(term, autoescape=True),
             Transaction.items.any(func.lower(TransactionItem.product_name_snapshot).contains(term, autoescape=True)),
         ))
-    query = query.order_by(Transaction.business_date.desc(), Transaction.created_at.desc(), Transaction.id.desc())
+    return query.order_by(Transaction.business_date.desc(), Transaction.created_at.desc(), Transaction.id.desc())
+
+
+def list_transactions(
+    session: Session, type_filter: str | None, status: str | None, start: date | None, end: date | None,
+    search: str, limit: int, offset: int,
+) -> Page[TransactionSummary]:
+    query = filtered_transactions(type_filter, status, start, end, search)
     return read_page(session, query, TransactionSummary, limit, offset)
+
+
+def spreadsheet_text(value: str | None) -> str:
+    if value is None:
+        return ""
+    for char in normalize("NFKC", value):
+        if char in "=+-@\t\r\n":
+            return "'" + value
+        if not char.isspace() and not category(char).startswith("C"):
+            break
+    return value
+
+
+def export_transactions(
+    session: Session, type_filter: str | None, status: str | None, start: date | None, end: date | None,
+    search: str,
+) -> bytes:
+    query = filtered_transactions(type_filter, status, start, end, search)
+    session.execute(text("SET TRANSACTION READ ONLY"))
+    records = session.scalars(query.limit(EXPORT_ROW_LIMIT + 1)).all()
+    if len(records) > EXPORT_ROW_LIMIT:
+        raise BusinessError(
+            "export_too_large", f"More than {EXPORT_ROW_LIMIT:,} transactions match. Narrow the filters to export CSV.", 422,
+        )
+    output = StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(EXPORT_COLUMNS)
+    for record in records:
+        writer.writerow((
+            record.id, record.business_date.isoformat(), record.created_at.astimezone(KOLKATA).isoformat(),
+            record.type, spreadsheet_text(record.customer_name_snapshot), spreadsheet_text(record.supplier_name),
+            record.payment_method, format(record.amount, ".2f"), record.status, record.reversal_of,
+            spreadsheet_text(record.category), spreadsheet_text(record.description), spreadsheet_text(record.reversal_reason),
+        ))
+    return output.getvalue().encode("utf-8-sig")
 
 
 def load_transaction(session: Session, transaction_id: UUID, *, lock: bool) -> Transaction:
@@ -90,10 +140,12 @@ def transaction_detail(session: Session, transaction_id: UUID) -> TransactionDet
     )
 
 
-def reverse_transaction(session: Session, transaction_id: UUID, data: Reverse, key: str) -> Posted:
+def reverse_transaction(
+    session: Session, transaction_id: UUID, data: Reverse, key: str, *, seed_at: datetime | None = None,
+) -> Posted:
     confirmed(data.confirmed)
     digest = fingerprint("reverse", {"transaction_id": transaction_id, "reason": data.reason})
-    with session.begin():
+    with (session.begin_nested() if seed_at is not None else session.begin()):
         replay = start_idempotent_write(session, key, digest)
         if replay:
             return post_result(session, replay)
@@ -128,7 +180,9 @@ def reverse_transaction(session: Session, transaction_id: UUID, data: Reverse, k
         if balance + opposite < 0:
             raise BusinessError("reversal_blocked", "Reversal would make the customer's outstanding balance negative.")
         reversal = add_transaction(
-            session, key, digest, type=original.type, business_date=business_day(), amount=original.amount,
+            session, key, digest, seed_at=seed_at, type=original.type,
+            business_date=seed_at.astimezone(KOLKATA).date() if seed_at is not None else business_day(),
+            amount=original.amount,
             payment_method=original.payment_method, customer_id=original.customer_id,
             customer_name_snapshot=original.customer_name_snapshot, supplier_name=original.supplier_name,
             category=original.category, reversal_of=original.id, reversal_reason=data.reason,
@@ -139,16 +193,18 @@ def reverse_transaction(session: Session, transaction_id: UUID, data: Reverse, k
                 shop_id=DEMO_SHOP_ID, transaction_id=reversal.id, product_id=item.product_id,
                 quantity=item.quantity, unit_price=item.unit_price, line_total=item.line_total,
                 product_name_snapshot=item.product_name_snapshot, unit_snapshot=item.unit_snapshot,
-                cost_snapshot=item.cost_snapshot,
+                cost_snapshot=item.cost_snapshot, **recorded_times(seed_at),
             )
             for item in original.items
         ])
         for move in original.movements:
             product = products[move.product_id]
-            move_stock(session, reversal, product, -move.quantity_delta, "reversal")
+            move_stock(session, reversal, product, -move.quantity_delta, "reversal", seed_at=seed_at)
             if original.type == "purchase":
                 product.cost_price = move.cost_snapshot
         if customer and opposite:
-            add_ledger(session, reversal, customer, opposite, balance, "reversal")
+            add_ledger(session, reversal, customer, opposite, balance, "reversal", seed_at=seed_at)
         original.status = "reversed"
+        if seed_at is not None:
+            original.updated_at = seed_at
         return post_result(session, reversal)

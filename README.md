@@ -13,13 +13,19 @@ docker compose up -d --build --wait
 
 Open [AKMVV](http://127.0.0.1:8080). The frontend binds to loopback by default. PostgreSQL, the API and the optional speech service are internal to Docker. The base startup requires no external credentials or downloaded speech model. Copy [.env.example](.env.example) to `.env` only to override local settings. Database initialization settings apply when the volume is first created.
 
-Check [database readiness](http://127.0.0.1:8080/api/v1/health/ready) and [Swagger UI](http://127.0.0.1:8080/api/v1/docs). [Speech readiness](http://127.0.0.1:8080/api/v1/health/speech) returns 503 while the optional service is unavailable. Manual transactions still work. Use `docker compose stop` to keep the demo data. The prototype has no authentication and is intended for local use with fictional data.
+Check [database readiness](http://127.0.0.1:8080/api/v1/health/ready) and [Swagger UI](http://127.0.0.1:8080/api/v1/docs). [Speech readiness](http://127.0.0.1:8080/api/v1/health/speech) returns 503 while the optional service is unavailable. Manual transactions still work. Use `docker compose stop` to keep the demo data.
+
+## Fictional demo data
+
+Fresh databases default to the rich seed with 72 products, 36 fictional customers and approximately 90 days of sales, purchases, expenses and customer ledger activity. The generator uses seed `61407` and anchors business dates to startup in Asia/Kolkata. Set `AKMVV_SEED_REFERENCE_DATE` to an ISO date such as `2026-11-30` to reproduce that period. Contact fields are blank.
+
+Initialization is atomic and preserves existing shops. Use an unused Compose project name and port for another fresh demo. To verify a newly seeded rich database before making transactions, run `docker compose exec -T backend python -m app.core.verify_demo_seed`. For the original acceptance fixture, set `AKMVV_SEED_MODE=minimal` before starting a fresh isolated project.
 
 ## Try a sale and repayment
 
 1. In **Sale**, add 2 kg Rice and 1 kg Sugar at ₹60/kg. Select **Credit** and **Ramesh**. Review the ₹180 total before confirming.
 2. In **Khata**, open Ramesh and record a ₹100 cash repayment. Review it and confirm.
-3. Inventory should show 23 kg Rice and 14 kg Sugar. Ramesh should owe ₹80. The dashboard should show ₹180 sales, ₹100 cash received, ₹330 outstanding dues, ₹124 cost of goods sold and ₹56 gross profit.
+3. Inventory should show 23 kg Rice and 14 kg Sugar. Ramesh should owe ₹80. With the rich seed, Rice crosses its 24 kg alert threshold. The transaction adds ₹180 to prior sales and the repayment adds ₹100 to prior cash receipts.
 
 ## Optional local voice input
 
@@ -34,7 +40,7 @@ The install needs internet access and the named speech cache survives a containe
 
 ## Install the PWA and test Android
 
-In **More → Settings → Install AKMVV**, use the install prompt or Android Chrome’s install menu when offered. The PWA caches the static app shell. When offline it hides financial records and disables recording and saves. On reconnect it fetches current data. Pending drafts require explicit confirmation. When an update is ready, finish your draft or recording and close all app windows before reopening.
+In **More → Settings → Install AKMVV**, use the install prompt or Android Chrome’s install menu when offered. The PWA caches the static app shell. When offline it hides financial records and disables recording, saves and CSV export. On reconnect it fetches current data. Pending drafts require explicit confirmation. When an update is ready, use **Update and reload**, or choose **Later** and return to it from Settings. Finish your recording, draft or pending save first. Close other AKMVV windows if prompted. An older Phase 6 installation may require one initial close and reopen to receive the updater.
 
 For a physical Android microphone test, use a temporary HTTPS listener over ADB USB reverse. Use Windows PowerShell 7, OpenSSL 3 and Android Platform Tools. Use a fresh isolated project so the test has its own data.
 
@@ -55,9 +61,9 @@ After testing, remove only **AKMVV Android Test CA** and the transferred `.cer` 
 
 ## Verification
 
-The MVP passed 50 backend tests and 27 browser tests, plus TypeScript, lint, build and Alembic checks. Physical Android acceptance covered home-screen installation, microphone input, keyboard interaction, the sale and repayment, and offline recovery. File-backed speech tests use user-provided synthetic recordings.
+The Phase 7 integrated baseline passed 79 backend tests and 46 browser tests, plus TypeScript, lint, build, Alembic and rich seed reconciliation. File-backed speech tests use synthetic recordings. Android microphone and recognition results vary by device and conditions.
 
-For backend integration tests, start a fresh isolated Compose project with `POSTGRES_DB=akmvv_phase2_verify` and run:
+For backend integration tests, start a fresh isolated Compose project with `POSTGRES_DB=akmvv_phase2_verify` and `AKMVV_SEED_MODE=minimal`, then run:
 
 ```sh
 docker compose -p akmvv-verify exec -T -e AKMVV_INTEGRATION_TESTS=1 -e AKMVV_PHASE2_TESTS=1 backend python -m unittest discover -s tests -v
@@ -65,7 +71,7 @@ docker compose -p akmvv-verify exec -T backend alembic current --check-heads
 docker compose -p akmvv-verify exec -T backend alembic check
 ```
 
-Frontend checks use Node.js 24 and the lockfile. The browser suites use Microsoft Edge by default. For isolated write tests, use port 8082 and `AKMVV_PHASE3_WRITES=1` for `test:phase3`, port 8083 and `AKMVV_VOICE_WRITES=1` for `test:voice`, or port 8087 and `AKMVV_PWA_WRITES=1` for `test:pwa`. Each suite expects its own fresh database and `AKMVV_TEST_ORIGIN` set to the corresponding `http://127.0.0.1` origin. `test:voice-live` uses port 8084, `AKMVV_VOICE_LIVE_WRITES=1`, the local model and the WAV paths in `AKMVV_SALE_WAV` and `AKMVV_REPAYMENT_WAV`.
+Frontend checks use Node.js 24 and the lockfile. The browser suites use Microsoft Edge by default. For isolated write tests, use port 8082 and `AKMVV_PHASE3_WRITES=1` for `test:phase3`, port 8083 and `AKMVV_VOICE_WRITES=1` for `test:voice`, or port 8087 and `AKMVV_PWA_WRITES=1` for `test:pwa`. Use a fresh minimal database for each suite and set `AKMVV_TEST_ORIGIN` to the corresponding `http://127.0.0.1` origin. `test:voice-live` uses port 8084, `AKMVV_VOICE_LIVE_WRITES=1`, the local model and the synthetic WAV paths in `AKMVV_SALE_WAV` and `AKMVV_REPAYMENT_WAV`. Run the read-only `test:ui` suite on either seed.
 
 ```sh
 npm --prefix frontend ci
@@ -76,6 +82,8 @@ npm --prefix frontend run build
 
 ## Security and limitations
 
-The local frontend and backend dependency audits found no known vulnerabilities at MVP acceptance. A separate audit of the pinned optional Speaches image flagged Python dependencies including Starlette, python-multipart, Gradio and Pillow. Those advisories remain open, and container OS packages were outside that audit. Keep Speaches private to Docker. The app needs no external AI service. Recognition and installed speech feedback voices vary by device, language and recording conditions.
+AKMVV is a local, single-shop demo with no authentication. Anyone who can reach the app can use the fictional shop. Keep the frontend on loopback and the optional Speaches service private to Docker. The default database credentials are local demo settings. The pinned speech image has open Python dependency advisories, including Starlette, python-multipart, Gradio and Pillow. Container OS packages were outside that audit. The speech profile is optional, and manual workflows work with it off.
+
+The backend base image includes a version of pip with open installation advisories. Standard startup uses the built image and the API has no package installation path. Build with a trusted package registry. The dependency scans cover known advisories for the package inventories checked.
 
 [Architecture](docs/ARCHITECTURE.md) · [Database](docs/DATABASE.md) · [API](docs/API.md) · [Design](docs/DESIGN.md) · [Product requirements](docs/PRD.md) · [Roadmap](docs/ROADMAP.md)

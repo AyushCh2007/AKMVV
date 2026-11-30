@@ -16,6 +16,15 @@ PRODUCTS = {
     "rice": ("chawal", "chaawal", "chaval", "chaaval", "चावल", "राइस", "राईस"),
     "sugar": ("chini", "cheeni", "chinni", "चीनी", "शक्कर", "shakkar", "सुगर", "शुगर"),
     "assam tea": ("assam chai", "assamtea", "chai", "tea", "असम चाय", "असम टी", "चाय"),
+    "toor dal": ("arhar dal", "tur dal", "अरहर दाल", "तूर दाल"),
+    "yellow moong dal": ("moong dal", "mung dal", "मूंग दाल"),
+    "whole wheat atta": ("atta", "wheat flour", "gehun ka atta", "आटा", "गेहूं का आटा"),
+    "iodised salt": ("namak", "नमक"),
+    "jaggery": ("gud", "gur", "गुड़"),
+    "mustard oil": ("sarson ka tel", "सरसों का तेल"),
+    "turmeric powder": ("haldi", "हल्दी"),
+    "cumin seeds": ("jeera", "जीरा"),
+    "fennel seeds": ("saunf", "सौंफ"),
 }
 CUSTOMERS = {"ramesh": ("रमेश", "raamesh"), "meera joshi": ("मीरा जोशी", "mira joshi", "meerajoshi")}
 PAYMENTS = {"cash": ("cash", "nakad", "nagad", "नकद", "कैश", "कॅश"),

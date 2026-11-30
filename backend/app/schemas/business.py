@@ -41,6 +41,7 @@ Quantity = Annotated[
     AfterValidator(lambda value: value.quantize(Decimal("0.001"))),
 ]
 PositiveQuantity = Annotated[Quantity, Field(gt=0)]
+NonnegativeQuantity = Annotated[Quantity, Field(ge=0)]
 Version = Annotated[int, Field(strict=True, ge=1, le=2_147_483_647)]
 
 
@@ -55,6 +56,7 @@ class ProductCreate(Input):
     selling_price: PositiveMoney
     cost_price: NonnegativeMoney | None = None
     initial_stock: Annotated[Quantity, Field(ge=0)] = Decimal("0.000")
+    low_stock_threshold: NonnegativeQuantity | None = None
 
 
 class ProductPatch(Input):
@@ -64,6 +66,7 @@ class ProductPatch(Input):
     selling_price: PositiveMoney | None = None
     cost_price: NonnegativeMoney | None = None
     active: StrictBool | None = None
+    low_stock_threshold: NonnegativeQuantity | None = None
 
 
 class CustomerCreate(Input):

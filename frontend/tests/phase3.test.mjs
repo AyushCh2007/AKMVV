@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright-core";
@@ -63,6 +63,71 @@ async function reverse(page, id, expectedFailure = false) {
     await page.getByText("Reversed", { exact: true }).waitFor();
   }
 }
+
+test("CSV export downloads current filters, reports failure and is unavailable offline", { skip: !allowWrites }, async () => {
+  const page = await browser.newPage({ acceptDownloads: true, viewport: { width: 390, height: 844 } });
+  try {
+    await open(page, "/history", "Transaction history");
+    const button = page.getByRole("button", { name: "Export CSV", exact: true });
+    await page.getByRole("button", { name: "Expense", exact: true }).click();
+    await page.getByLabel("Search transactions").fill("CSV missing fixture");
+    await page.getByText("No transactions match these filters.").waitFor();
+    await page.route("**/api/v1/reports/transactions.csv?*", async (route) => {
+      const url = new URL(route.request().url());
+      assert.equal(url.searchParams.get("type"), "expense");
+      assert.equal(url.searchParams.get("search"), "CSV missing fixture");
+      assert.equal(url.searchParams.has("limit"), false);
+      assert.equal(url.searchParams.has("offset"), false);
+      await page.getByRole("button", { name: "Exporting CSV…" }).waitFor();
+      assert.equal(await page.getByRole("button", { name: "Exporting CSV…" }).isDisabled(), true);
+      await route.continue();
+    }, { times: 1 });
+    const [download] = await Promise.all([page.waitForEvent("download"), button.click()]);
+    assert.match(download.suggestedFilename(), /^akmvv-transactions-\d{4}-\d{2}-\d{2}\.csv$/);
+    const file = await readFile(await download.path(), "utf8");
+    assert.match(file, /^\uFEFFtransaction_id,business_date,recorded_at_ist,/);
+    assert.equal(file.trimEnd().split("\r\n").length, 1);
+    await page.route("**/api/v1/reports/transactions.csv?*", (route) => route.fulfill({
+      status: 422, json: { error: { message: "Narrow the filters to export CSV." } },
+    }), { times: 1 });
+    await button.click();
+    await page.getByRole("alert").getByText("Narrow the filters to export CSV.").waitFor();
+    await page.context().setOffline(true);
+    await page.getByText(/Offline or shop unavailable/).first().waitFor();
+    assert.ok(!await button.isVisible() || await button.isDisabled());
+  } finally { await page.close(); }
+});
+
+test("low-stock alerts are editable, filterable and hidden offline", { skip: !allowWrites }, async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  try {
+    const rice = (await json(page, "/products")).items.find((item) => item.name === "Rice");
+    const history = (await json(page, "/transactions")).total;
+    const path = `/inventory/${rice.id}`;
+    await open(page, `${path}/edit`, "Edit product");
+    await page.getByLabel("Low-stock threshold (kg)", { exact: true }).fill(rice.stock_qty);
+    await page.getByRole("button", { name: "Save product" }).click();
+    await page.getByText("Low stock", { exact: true }).waitFor();
+    await open(page, "/", "Home");
+    await value(page, "dashboard-low-stock", "1");
+    await page.getByRole("link", { name: "View low-stock inventory" }).click();
+    assert.equal(await page.getByRole("button", { name: "Low stock only" }).getAttribute("aria-pressed"), "true");
+    await page.getByText("Low stock", { exact: true }).waitFor();
+    assert.equal(await page.getByText("Sugar", { exact: true }).count(), 0);
+    await page.context().setOffline(true);
+    await page.getByText(/Offline or shop unavailable/).waitFor();
+    assert.equal(await page.getByText("Low stock", { exact: true }).isVisible(), false);
+    await page.context().setOffline(false);
+    await page.getByText("Low stock", { exact: true }).waitFor();
+    await open(page, `${path}/edit`, "Edit product");
+    await page.getByLabel("Low-stock threshold (kg)", { exact: true }).fill("");
+    await page.getByRole("button", { name: "Save product" }).click();
+    await page.getByText("Disabled", { exact: true }).waitFor();
+    const result = await json(page, `/products/${rice.id}`);
+    assert.deepEqual([result.stock_qty, result.low_stock_threshold, result.low_stock], [rice.stock_qty, null, false]);
+    assert.equal((await json(page, "/transactions")).total, history);
+  } finally { await page.close(); }
+});
 
 test("mobile navigation, keyboard focus, unavailable voice, loading, retry and empty state", async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });

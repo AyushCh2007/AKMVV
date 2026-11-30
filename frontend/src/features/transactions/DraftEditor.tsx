@@ -4,12 +4,15 @@ import { navigate } from "../../app/navigation";
 import { Action, Button, Card, ErrorNotice, Field, Header, Loading, Notice } from "../../components/ui";
 import { api, ApiError, useResource } from "../../lib/api";
 import { useCustomers, useProducts } from "../../lib/catalog";
-import { type Customer, type Draft, type DraftItem, type DraftKind, type DraftPayload, type Payment, type Posted,
-  type Product, type Unit, draftTitles, payments } from "../../lib/contracts";
+import { type CorrectionResult, type Customer, type Draft, type DraftItem, type DraftKind, type DraftPayload, type Payment, type Posted, type Transaction,
+  type Product, type RepaymentContext, type Unit, draftTitles, payments } from "../../lib/contracts";
 import { day, money, quantity, today } from "../../lib/format";
 import { restore, store, useReplay } from "../../lib/replay";
-import { say } from "../voice/audio";
+import { useConnection } from "../../lib/connectivity";
+import { stopFeedback } from "../voice/audio";
+import { feedbackText, receiptFeedback, speakFeedback, type FeedbackMode } from "../voice/feedback";
 import { activeVoiceDraft, voicePreferences } from "../voice/preferences";
+import { Clarification } from "../voice/Clarification";
 
 const blankLine: DraftItem = { product_id: null, quantity: null, unit_price: null, unit: null };
 const dateLabel = "Business date";
@@ -111,16 +114,19 @@ function ItemsEditor({ items, change, products, purchase, voice }: {
 type EditorState = { payload: DraftPayload; draft: Draft | null; reviewing: boolean };
 type Confirmation = { confirmed: true; version: number };
 
-export function ResumeDraft({ kind, draftId, editing }: { kind: DraftKind; draftId: string; editing: boolean }) {
+export function ResumeDraft({ kind, draftId, editing, onContinueVoice }: {
+  kind: DraftKind; draftId: string; editing: boolean; onContinueVoice: (context: RepaymentContext) => void;
+}) {
   const current = useResource<Draft>(`/drafts/${draftId}`);
   if (current.loading) return <Loading />;
   if (current.error) return <ErrorNotice error={current.error} retry={current.retry} />;
   if (!current.data || current.data.payload.type !== kind) return <Notice>This draft does not match this transaction form.</Notice>;
-  return <DraftEditor kind={kind} initialDraft={current.data} startEditing={editing} />;
+  return <DraftEditor kind={kind} initialDraft={current.data} startEditing={editing} onContinueVoice={onContinueVoice} />;
 }
 
-export function DraftEditor({ kind, customerId, initialDraft, startEditing }: {
+export function DraftEditor({ kind, customerId, initialDraft, startEditing, onContinueVoice }: {
   kind: DraftKind; customerId?: string; initialDraft?: Draft; startEditing?: boolean;
+  onContinueVoice?: (context: RepaymentContext) => void;
 }) {
   const slot = `akmvv:draft:${kind}:${initialDraft?.draft_id ?? customerId ?? ""}`;
   const [state, setState] = useState<EditorState>(() => {
@@ -135,11 +141,36 @@ export function DraftEditor({ kind, customerId, initialDraft, startEditing }: {
   const [error, setError] = useState<unknown>();
   const [busy, setBusy] = useState(false);
   const [receipt, setReceipt] = useState(() => restore<Posted>(`${slot}:receipt`));
+  const { online } = useConnection();
+  const completed = useResource<Transaction>(receipt ? `/transactions/${receipt.transaction_id}` : "");
+  const announceReceipt = useRef(false);
   const sending = useRef(false);
   const headline = useRef<HTMLHeadingElement>(null);
   const posting = useReplay<Confirmation>(`${slot}:confirmation`);
   const { payload, draft, reviewing } = state;
   const voice = draft?.voice_context;
+  const prefs = voicePreferences();
+  const mode = voice && draft && prefs.language === "auto"
+    ? restore<FeedbackMode>(`${activeVoiceDraft}:feedback:${draft.draft_id}`) ?? "en" : voice ? prefs.language : "en";
+  useEffect(() => () => stopFeedback(), []);
+  useEffect(() => {
+    if (!online) {
+      announceReceipt.current = false;
+      stopFeedback();
+    } else if (receipt && announceReceipt.current && !completed.loading) {
+      announceReceipt.current = false;
+      speakFeedback(receiptFeedback(kind, receipt, completed.data), mode, prefs.feedback);
+    }
+  }, [online, receipt, completed.loading, completed.data, kind, mode, prefs.feedback]);
+  const sourceId = receipt && voice && kind === "sale" && draft.payload.payment_method === "credit" ? draft.draft_id : null;
+  const { data: followUp } = useResource<RepaymentContext>(sourceId ? `/voice/repayment-context/${sourceId}` : "");
+  const [expiredContext, setExpiredContext] = useState<string>();
+  const expiresAt = followUp?.expires_at;
+  useEffect(() => {
+    if (!sourceId || !expiresAt) return;
+    const timer = window.setTimeout(() => setExpiredContext(sourceId), Math.max(0, Date.parse(expiresAt) - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [sourceId, expiresAt]);
   const back = customerId ? `/khata/${customerId}` : kind === "purchase" ? "/purchases" :
     kind === "expense" ? "/expenses" : kind === "sale" ? "/" : "/khata";
   const productOptions = useProducts();
@@ -209,6 +240,22 @@ export function DraftEditor({ kind, customerId, initialDraft, startEditing }: {
     finally { sending.current = false; setBusy(false); }
   }
 
+  async function selectCandidate(field: string, candidateId: string) {
+    if (!draft || sending.current || posting.attempt || expired || stale) return;
+    sending.current = true;
+    setBusy(true);
+    setError(undefined);
+    posting.clearError();
+    try {
+      const { draft: next } = await api<CorrectionResult>(`/drafts/${draft.draft_id}/correct`, {
+        method: "POST", body: { field, candidate_id: candidateId, version: draft.version },
+      });
+      setState({ payload: next.payload, draft: next, reviewing: true });
+      headline.current?.focus();
+    } catch (cause) { setError(cause); }
+    finally { sending.current = false; setBusy(false); }
+  }
+
   async function cancel() {
     if (sending.current || posting.attempt) return;
     sending.current = true;
@@ -229,12 +276,9 @@ export function DraftEditor({ kind, customerId, initialDraft, startEditing }: {
     const saved = await posting.send<Posted>(`/drafts/${draft.draft_id}/confirm`, { confirmed: true, version: draft.version });
     if (saved) {
       store(`${slot}:receipt`, saved);
+      announceReceipt.current = Boolean(voice);
       setReceipt(saved);
       if (initialDraft?.draft_id === restore<string>(activeVoiceDraft)) store(activeVoiceDraft, null);
-      if (voice) {
-        const prefs = voicePreferences();
-        say("Transaction saved successfully.", "लेन-देन सहेज लिया गया।", prefs.language, prefs.feedback);
-      }
     }
   }
 
@@ -244,16 +288,21 @@ export function DraftEditor({ kind, customerId, initialDraft, startEditing }: {
     navigate(destination);
   }
 
-  if (receipt) return <div className="form-page stack">
+  if (receipt) return <div className="form-page stack"
+    data-reloadable-receipt={restore<Posted>(`${slot}:receipt`)?.transaction_id === receipt.transaction_id ? "" : undefined}>
     <Header title="Transaction saved" />
     <Card className="stack"><div className="success-icon"><Check aria-hidden /></div>
       <h2 tabIndex={-1} ref={headline}>Saved successfully</h2>
-      {draft?.calculated_total && <p className="metric-value">{money(draft.calculated_total)}</p>}
+      <p role="status">{feedbackText(receiptFeedback(kind, receipt, completed.data), mode)}</p>
       {receipt.balance !== null && <p>Outstanding balance {money(receipt.balance)}</p>}
       {receipt.stock_updates.length > 0 && <p>Stock updated for {receipt.stock_updates.length} {receipt.stock_updates.length === 1 ? "product" : "products"}.</p>}
       <div className="actions"><Action to={`/history/${receipt.transaction_id}`} onNavigate={() => {
         store(`${slot}:receipt`, null); store(slot, null);
-      }}>View transaction</Action><Button tone="secondary" onClick={() => closeReceipt(back)}>Done</Button></div>
+      }}>View transaction</Action>
+        {followUp && expiredContext !== sourceId && onContinueVoice && <Button tone="secondary" onClick={() => {
+          if (Date.now() < Date.parse(followUp.expires_at)) { stopFeedback(); onContinueVoice(followUp); }
+        }}>Continue by voice</Button>}
+        <Button tone="secondary" onClick={() => closeReceipt(back)}>Done</Button></div>
     </Card>
   </div>;
 
@@ -261,6 +310,7 @@ export function DraftEditor({ kind, customerId, initialDraft, startEditing }: {
     <Header title={reviewing ? `Review ${kind === "credit" ? "credit" : kind}` : draftTitles[kind]} back={posting.attempt ? undefined : back} />
     <Card className="stack">
       <ErrorNotice error={reviewError} />
+      {Boolean(posting.error) && !posting.attempt && <Notice>Save failed. Review the details before trying again.</Notice>}
       {posting.attempt && !posting.busy && <Notice>The save outcome is unknown. Retry the same confirmation to recover its receipt.</Notice>}
       {expired && !posting.attempt && <div><Button tone="secondary" onClick={() => {
         setState((old) => ({ ...old, draft: null, reviewing: false })); setError(undefined); posting.clearError();
@@ -271,9 +321,9 @@ export function DraftEditor({ kind, customerId, initialDraft, startEditing }: {
         <p className="text-secondary">Inventory and balances update after you confirm.</p>
         {initialDraft && initialDraft.status !== "pending" && !posting.attempt &&
           <Notice>This draft is {initialDraft.status}.</Notice>}
-        {voice?.issues.map((issue) => <Notice key={issue.field}>{issue.message}
-          {issue.candidates.length > 0 && ` Candidates ${issue.candidates.map((one) => one.name).join(", ")}.`}
-        </Notice>)}
+        {voice?.issues.map((issue) => <Clarification key={issue.field} issue={issue}
+          onSelect={(field, id) => void selectCandidate(field, id)}
+          disabled={!active || Boolean(posting.attempt) || expired || stale || draft.status !== "pending"} />)}
         {!!draft.missing_fields.length && <Notice>Enter the missing details before confirming.</Notice>}
         {draft.warnings.map((warning) => <Notice key={warning}>{warning}</Notice>)}
         <dl className="detail-data">

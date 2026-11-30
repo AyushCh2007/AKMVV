@@ -12,6 +12,9 @@ export function message(error: unknown) {
   return error instanceof Error ? error.message : "Something went wrong. Please try again.";
 }
 
+let inFlightWrites = 0;
+export const hasInFlightWrite = () => inFlightWrites > 0;
+
 export async function api<T>(path: string, options: {
   method?: "GET" | "POST" | "PATCH"; body?: unknown; key?: string; signal?: AbortSignal;
 } = {}): Promise<T> {
@@ -21,6 +24,8 @@ export async function api<T>(path: string, options: {
   if (options.key) headers.set("Idempotency-Key", options.key);
   const timeout = AbortSignal.timeout(15_000);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  const writes = options.method === "POST" || options.method === "PATCH";
+  if (writes) inFlightWrites++;
   try {
     const response = await fetch(`/api/v1${path}`, {
       method: options.method, body: options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -37,6 +42,8 @@ export async function api<T>(path: string, options: {
     if (error instanceof ApiError) throw error;
     if (options.signal?.aborted) throw error;
     throw new ApiError(timeout.aborted ? "The request timed out." : "Could not connect to the shop service.");
+  } finally {
+    if (writes) inFlightWrites--;
   }
 }
 
